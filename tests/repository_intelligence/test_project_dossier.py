@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from pathlib import Path
 
 import pytest
@@ -416,4 +417,24 @@ def test_project_dossier_source_catalog_excludes_common_secret_paths_and_names(t
     assert "private/loader.py" not in paths
     assert ".aws/loader.py" not in paths
     assert "tokenizer.py" in paths
+
+def test_project_dossier_source_catalog_rejects_noncanonical_snapshot_paths(tmp_path: Path):
+    vault, repo = _vault(tmp_path)
+    snapshot = vault.snapshot_repository("sample", repo)
+    snapshot_path = Path(snapshot["snapshot_path"])
+    payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    payload["entries"].extend([
+        {"path": r"..\\outside.py", "kind": "file", "language": "Python", "size": 1, "sha256": "a" * 64},
+        {"path": r"nested\\main.py", "kind": "file", "language": "Python", "size": 1, "sha256": "b" * 64},
+        {"path": r"C:\\secrets\\leak.py", "kind": "file", "language": "Python", "size": 1, "sha256": "c" * 64},
+    ])
+    snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    dossier = build_project_dossier(vault=vault, project_id="sample")
+    paths = {item["path"] for item in dossier["repository"]["source_catalog"]["entries"]}
+
+    assert "main.py" in paths
+    assert r"..\\outside.py" not in paths
+    assert r"nested\\main.py" not in paths
+    assert r"C:\\secrets\\leak.py" not in paths
 
