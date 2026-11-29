@@ -398,6 +398,9 @@ def test_project_dossier_source_catalog_excludes_common_secret_paths_and_names(t
     aws_dir.mkdir()
     (aws_dir / "loader.py").write_text("AWS_PRIVATE = True\n", encoding="utf-8")
     (repo / "tokenizer.py").write_text("def tokenize(value): return value\n", encoding="utf-8")
+    (repo / "my_secret.py").write_text("SECRET = 123\n", encoding="utf-8")
+    (repo / "token_prod.py").write_text("TOKEN = 123\n", encoding="utf-8")
+    (repo / "api_key.py").write_text("API_KEY = 123\n", encoding="utf-8")
     vault.snapshot_repository("sample", repo)
 
     dossier = build_project_dossier(vault=vault, project_id="sample")
@@ -405,6 +408,9 @@ def test_project_dossier_source_catalog_excludes_common_secret_paths_and_names(t
 
     assert "secret.py" not in paths
     assert "credentials-prod.py" not in paths
+    assert "my_secret.py" not in paths
+    assert "token_prod.py" not in paths
+    assert "api_key.py" not in paths
     assert "token.json" not in paths
     assert "service-account.json" not in paths
     assert "private/loader.py" not in paths
