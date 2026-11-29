@@ -9,7 +9,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from core.vault.catalog import VaultCatalog
@@ -231,8 +231,18 @@ def build_project_dossier(
                 if not isinstance(entry, dict) or entry.get("kind", "file") != "file":
                     continue
                 relative = str(entry.get("path") or "")
-                parts = Path(relative).parts
-                if not relative or Path(relative).is_absolute() or ".." in parts:
+                # Snapshot paths use canonical POSIX separators; reject alternate
+                # separators and rooted/drive paths instead of normalizing them.
+                if not relative or "\\" in relative:
+                    continue
+                windows_path = PureWindowsPath(relative)
+                parts = relative.split("/")
+                if (
+                    Path(relative).is_absolute()
+                    or windows_path.is_absolute()
+                    or windows_path.drive
+                    or any(part in {"", ".", ".."} for part in parts)
+                ):
                     continue
                 lower_parts = [part.casefold() for part in parts]
                 filename = lower_parts[-1]
@@ -259,7 +269,7 @@ def build_project_dossier(
                     role = "source"
                 digest = entry.get("sha256")
                 candidates.append({
-                    "path": relative.replace("\\", "/"),
+                    "path": relative,
                     "role": role,
                     "language": language,
                     "size_bytes": entry.get("size"),
