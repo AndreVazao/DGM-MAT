@@ -221,6 +221,11 @@ def build_project_dossier(
                 "refresh_token-", "access-token-", "refresh-token-",
                 "service-account-", "service_account_",
             )
+            sensitive_name_pattern = re.compile(
+                r"(?:^|[._-])(?:secret|secrets|credential|credentials|token|tokens|"
+                r"password|passwd|api[_-]?key|private[_-]?key|access[_-]?token|"
+                r"refresh[_-]?token|service[_-]?account)(?:[._-]|$)"
+            )
             candidates: list[dict[str, Any]] = []
             for entry in tree_payload.get("entries", []):
                 if not isinstance(entry, dict) or entry.get("kind", "file") != "file":
@@ -236,6 +241,7 @@ def build_project_dossier(
                 if (
                     filename in sensitive_names
                     or filename.startswith((".env.",) + sensitive_prefixes)
+                    or sensitive_name_pattern.search(filename) is not None
                     or filename.endswith(sensitive_suffixes)
                 ):
                     continue
