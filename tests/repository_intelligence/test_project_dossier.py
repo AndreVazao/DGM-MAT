@@ -434,7 +434,7 @@ def test_project_dossier_source_catalog_rejects_noncanonical_snapshot_paths(tmp_
     snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
 
     dossier = build_project_dossier(vault=vault, project_id="sample")
-    paths = {item["path"] for item in dossier["repository"]["source_catalog"]["entries"]}
+    paths = [item["path"] for item in dossier["repository"]["source_catalog"]["entries"]]
 
     assert "main.py" in paths
     assert "../outside.py" not in paths
