@@ -420,13 +420,16 @@ def test_project_dossier_source_catalog_excludes_common_secret_paths_and_names(t
 
 def test_project_dossier_source_catalog_rejects_noncanonical_snapshot_paths(tmp_path: Path):
     vault, repo = _vault(tmp_path)
+    nested = repo / "nested"
+    nested.mkdir()
+    (nested / "main.py").write_text("def main(): return 1\n", encoding="utf-8")
     snapshot = vault.snapshot_repository("sample", repo)
     snapshot_path = Path(snapshot["snapshot_path"])
     payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
     payload["entries"].extend([
-        {"path": r"..\\outside.py", "kind": "file", "language": "Python", "size": 1, "sha256": "a" * 64},
-        {"path": r"nested\\main.py", "kind": "file", "language": "Python", "size": 1, "sha256": "b" * 64},
-        {"path": r"C:\\secrets\\leak.py", "kind": "file", "language": "Python", "size": 1, "sha256": "c" * 64},
+        {"path": r"..\outside.py", "kind": "file", "language": "Python", "size": 1, "sha256": "a" * 64},
+        {"path": r"nested\main.py", "kind": "file", "language": "Python", "size": 1, "sha256": "b" * 64},
+        {"path": r"C:\workspace\main.py", "kind": "file", "language": "Python", "size": 1, "sha256": "c" * 64},
     ])
     snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -434,7 +437,7 @@ def test_project_dossier_source_catalog_rejects_noncanonical_snapshot_paths(tmp_
     paths = {item["path"] for item in dossier["repository"]["source_catalog"]["entries"]}
 
     assert "main.py" in paths
-    assert r"..\\outside.py" not in paths
-    assert r"nested\\main.py" not in paths
-    assert r"C:\\secrets\\leak.py" not in paths
+    assert "../outside.py" not in paths
+    assert paths.count("nested/main.py") == 1
+    assert "C:/workspace/main.py" not in paths
 
