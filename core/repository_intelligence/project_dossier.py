@@ -228,8 +228,11 @@ def build_project_dossier(
                 r"password|passwd|api[_-]?key|private[_-]?key|access[_-]?token|"
                 r"refresh[_-]?token|service[_-]?account)(?:[._-]|$)"
             )
+            snapshot_entries = tree_payload.get("entries", [])
+            if not isinstance(snapshot_entries, list):
+                raise ValueError("snapshot entries must be a list")
             candidates: list[dict[str, Any]] = []
-            for entry in tree_payload.get("entries", []):
+            for entry in snapshot_entries:
                 if not isinstance(entry, dict) or entry.get("kind", "file") != "file":
                     continue
                 relative = str(entry.get("path") or "")
