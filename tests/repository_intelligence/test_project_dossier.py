@@ -437,7 +437,26 @@ def test_project_dossier_source_catalog_rejects_noncanonical_snapshot_paths(tmp_
     paths = [item["path"] for item in dossier["repository"]["source_catalog"]["entries"]]
 
     assert "main.py" in paths
+    assert r"..\outside.py" not in paths
+    assert r"nested\main.py" not in paths
+    assert r"C:\workspace\main.py" not in paths
     assert "../outside.py" not in paths
     assert paths.count("nested/main.py") == 1
     assert "C:/workspace/main.py" not in paths
+
+
+@pytest.mark.parametrize("invalid_payload", ["[]", "null"])
+def test_project_dossier_source_catalog_returns_unavailable_for_non_object_snapshot(
+    tmp_path: Path, invalid_payload: str
+):
+    vault, repo = _vault(tmp_path)
+    snapshot = vault.snapshot_repository("sample", repo)
+    Path(snapshot["snapshot_path"]).write_text(invalid_payload, encoding="utf-8")
+
+    dossier = build_project_dossier(vault=vault, project_id="sample")
+    catalog = dossier["repository"]["source_catalog"]
+
+    assert catalog["status"] == "unavailable"
+    assert catalog["entries"] == []
+    assert catalog["returned"] == 0
 
