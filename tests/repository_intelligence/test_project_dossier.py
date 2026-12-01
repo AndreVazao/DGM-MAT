@@ -460,3 +460,22 @@ def test_project_dossier_source_catalog_returns_unavailable_for_non_object_snaps
     assert catalog["entries"] == []
     assert catalog["returned"] == 0
 
+
+
+@pytest.mark.parametrize("invalid_entries", ["{}", "not-a-list"])
+def test_project_dossier_source_catalog_returns_unavailable_for_non_list_entries(
+    tmp_path: Path, invalid_entries: str
+):
+    vault, repo = _vault(tmp_path)
+    snapshot = vault.snapshot_repository("sample", repo)
+    snapshot_path = Path(snapshot["snapshot_path"])
+    payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    payload["entries"] = json.loads(invalid_entries) if invalid_entries == "{}" else invalid_entries
+    snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    dossier = build_project_dossier(vault=vault, project_id="sample")
+    catalog = dossier["repository"]["source_catalog"]
+
+    assert catalog["status"] == "unavailable"
+    assert catalog["entries"] == []
+    assert catalog["returned"] == 0
