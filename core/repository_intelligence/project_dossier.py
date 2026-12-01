@@ -184,6 +184,8 @@ def build_project_dossier(
             if snapshot_file.stat().st_size > 10_000_000:
                 raise OSError("snapshot exceeds size limit")
             tree_payload = json.loads(snapshot_file.read_text(encoding="utf-8"))
+            if not isinstance(tree_payload, dict):
+                raise ValueError("snapshot payload must be an object")
             expected_repository = str(Path(source_row["repository_path"]).resolve())
             actual_repository = str(Path(str(tree_payload.get("repository_path") or "")).resolve())
             if tree_payload.get("project_id") != project_id or actual_repository != expected_repository:
