@@ -16,7 +16,7 @@ def test_windows_installer_requires_independent_executable_digest_before_mutatio
     )
     runtime_stop = script.index("Request-GracefulRuntimeShutdown -ExecutablePath")
 
-    assert digest_parameter < digest_validation < backup_root_creation
+    assert digest_parameter < digest_validation < runtime_stop < backup_root_creation
     assert digest_validation < runtime_stop
     assert "^[A-Fa-f0-9]{64}$" in script
     assert "[StringComparison]::OrdinalIgnoreCase" in script
