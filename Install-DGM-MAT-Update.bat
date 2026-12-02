@@ -13,6 +13,14 @@ if not exist "%UPDATER%" (
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%UPDATER%" -PackageRoot "%PACKAGE_ROOT%"
 set "RESULT=%ERRORLEVEL%"
 
+if "%RESULT%"=="3" (
+    echo.
+    echo The new DGM-MAT version was installed and backed up, but runtime startup/readiness failed.
+    echo Do not uninstall or delete the backup. Review the installer output and backend-service.log.
+    pause
+    exit /b 3
+)
+
 if not "%RESULT%"=="0" (
     echo.
     echo DGM-MAT update did not complete. No automatic process termination was attempted.
@@ -22,6 +30,7 @@ if not "%RESULT%"=="0" (
 )
 
 echo.
-echo DGM-MAT update completed. The runtime remains stopped until you launch it.
+echo DGM-MAT update completed. Full runtime and queue-worker readiness passed.
+echo Open DGM-MAT Chat from the desktop shortcut when needed.
 pause
 exit /b 0
