@@ -14,7 +14,7 @@ def test_windows_installer_requires_independent_executable_digest_before_mutatio
     backup_root_creation = script.index(
         'New-Item -ItemType Directory -Path $BackupRoot -Force'
     )
-    runtime_stop = script.index("Stop-ExactInstalledProcess -ExecutablePath")
+    runtime_stop = script.index("Request-GracefulRuntimeShutdown -ExecutablePath")
 
     assert digest_parameter < digest_validation < backup_root_creation
     assert digest_validation < runtime_stop
@@ -32,3 +32,16 @@ def test_windows_build_publishes_executable_digest_as_separate_artifact_file():
     assert 'publish\\DGM-MAT.exe.sha256' in workflow
     assert '"$exeHash  DGM-MAT.exe"' in workflow
     assert "Executable SHA-256 sidecar missing or malformed" in workflow
+
+
+def test_windows_update_starts_full_runtime_and_requires_queue_worker_readiness():
+    script = (ROOT / "scripts" / "install_windows_update.ps1").read_text(encoding="utf-8")
+    launcher = (ROOT / "Install-DGM-MAT-Update.bat").read_text(encoding="utf-8")
+
+    assert 'start --mode full' in script
+    assert 'import psutil' in script
+    assert '$runtimeStarted = $true' in script
+    assert 'UPDATE_INSTALLED_RUNTIME_START_FAILED' in script
+    assert 'The runtime remains stopped' not in script
+    assert 'Full runtime and queue-worker readiness passed' in launcher
+    assert 'runtime startup/readiness failed' in launcher
