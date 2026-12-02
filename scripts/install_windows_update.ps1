@@ -400,7 +400,7 @@ else {
     }
 }
 
-$manifest.runtime_start = [ordered]@{
+$manifest["runtime_start"] = [ordered]@{
     attempted = $true
     started = $runtimeStarted
     manager = $launcherTarget
