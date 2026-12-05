@@ -19,7 +19,7 @@ O artefacto Windows inclui:
 3. Extrai o ZIP para uma pasta normal com permissões de escrita. Não o extraías por cima da pasta de instalação do DGM-MAT.
 4. Fecha a janela do cockpit DGM-MAT Chat. Não apagues nem alteres a instalação ou os dados locais.
 5. Faz duplo clique em `Install-DGM-MAT-Update.bat`. Aprova o pedido UAC do Windows apenas depois de confirmares o checksum do ZIP.
-6. O atualizador valida o hash do executável, confirma que o processo que escuta na porta 8181 pertence ao executável DGM-MAT esperado, pede o encerramento normal e aguarda. Nunca termina processos à força.
+6. O atualizador valida o hash do executável, confirma que o processo que escuta na porta 8181 pertence ao executável DGM-MAT esperado, pede o encerramento normal e aguarda. Não força o encerramento de processos preexistentes ou não relacionados. Se o arranque da nova versão falhar após timeout, o service manager pode terminar apenas o processo-filho que ele próprio iniciou, como limpeza da tentativa falhada.
 7. O atualizador guarda cópias do executável anterior, do launcher de serviço, das pastas de runtime/recuperação/relatórios e do Vault local completo em `update-backups`. Não elimina backups antigos nem dados do utilizador.
 8. Substitui apenas os ficheiros geridos do runtime e cria `INSTALL-MANIFEST.json` com hashes e localizações das cópias. Credenciais, worktrees e memória persistente ficam intocadas.
 9. Depois da substituição, o atualizador procura um Python local com `psutil` e executa `backend_service.py start --mode full`. O service manager só devolve sucesso quando a API, a sessão autenticada, o estado `running` e o worker da fila persistente estão prontos. O cockpit continua a ser um cliente separado e pode ser aberto pelo atalho após essa validação.
