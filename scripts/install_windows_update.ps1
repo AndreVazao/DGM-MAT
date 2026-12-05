@@ -365,6 +365,49 @@ $manifest = [ordered]@{
     )
     note = "The executable and its managed startup launcher were replaced. Configuration, credentials, runtime/cognition data, memory repositories and worktrees were not uninstalled or deleted."
 }
+# Start the managed full runtime immediately after replacing the executable.
+# The service manager performs authenticated API, runtime-status and queue-worker readiness checks.
+$pythonCandidates = @()
+if ($env:DGM_PYTHON_EXECUTABLE) { $pythonCandidates += $env:DGM_PYTHON_EXECUTABLE }
+$pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+if ($pythonCommand) { $pythonCandidates += $pythonCommand.Source }
+if ($env:LOCALAPPDATA) {
+    $pythonCandidates += (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe")
+}
+$pythonCandidates += "C:\Python312\python.exe"
+$pythonPath = $null
+foreach ($candidate in ($pythonCandidates | Select-Object -Unique)) {
+    if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+    & $candidate -c "import psutil" *> $null
+    if ($LASTEXITCODE -eq 0) { $pythonPath = $candidate; break }
+}
+$runtimeStarted = $false
+$runtimeStartMessage = $null
+if (-not $pythonPath) {
+    $runtimeStartMessage = "No usable Python installation with psutil was found to run the verified service manager."
+}
+else {
+    Write-Host "Starting DGM-MAT full runtime and verifying API, authenticated runtime status and durable queue worker..."
+    $startupOutput = & $pythonPath $launcherTarget start --mode full 2>&1
+    $startupExitCode = $LASTEXITCODE
+    $startupOutput | ForEach-Object { Write-Host $_ }
+    if ($startupExitCode -eq 0) {
+        $runtimeStarted = $true
+        $runtimeStartMessage = "Full runtime and durable queue worker passed service-manager readiness."
+    }
+    else {
+        $runtimeStartMessage = "Service manager returned exit code $startupExitCode. Review logs at $(Join-Path $installRoot 'logs\backend-service.log')."
+    }
+}
+
+$manifest["runtime_start"] = [ordered]@{
+    attempted = $true
+    started = $runtimeStarted
+    manager = $launcherTarget
+    python = $pythonPath
+    message = $runtimeStartMessage
+    checked_at = (Get-Date).ToString("o")
+}
 $manifestPath = Join-Path $backupDirectory "INSTALL-MANIFEST.json"
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding utf8
 
@@ -376,4 +419,8 @@ Write-Host "Launcher SHA-256: $launcherSourceHash"
 Write-Host "Backup: $backupDirectory"
 Write-Host "Manifest: $manifestPath"
 if ($cockpitShortcutPath) { Write-Host "Chat cockpit shortcut: $cockpitShortcutPath" }
-Write-Host "The runtime was not started. The startup shortcut will now launch the installed executable through the updated service manager."
+if (-not $runtimeStarted) {
+    Write-Error "UPDATE_INSTALLED_RUNTIME_START_FAILED: $runtimeStartMessage. The new executable and backup are preserved. The service manager may have stopped only the child process it spawned after a failed startup; pre-existing and unrelated processes are not force-stopped."
+    exit 3
+}
+Write-Host "DGM-MAT full runtime started and passed readiness. The chat cockpit remains a separate client and can now be opened."
