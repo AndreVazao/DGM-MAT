@@ -45,3 +45,14 @@ def test_windows_update_starts_full_runtime_and_requires_queue_worker_readiness(
     assert 'The runtime remains stopped' not in script
     assert 'Full runtime and queue-worker readiness passed' in launcher
     assert 'runtime startup/readiness failed' in launcher
+
+
+def test_update_failure_messages_match_bounded_process_cleanup_behavior():
+    script = (ROOT / "scripts" / "install_windows_update.ps1").read_text(encoding="utf-8")
+    launcher = (ROOT / "Install-DGM-MAT-Update.bat").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "operations" / "WINDOWS_UPDATE_V1.md").read_text(encoding="utf-8")
+
+    assert "may have stopped only the child process it spawned" in script
+    assert "No automatic process termination was attempted" not in launcher
+    assert "A graceful shutdown may already have been requested" in launcher
+    assert "may terminate only the process-filho" in guide
