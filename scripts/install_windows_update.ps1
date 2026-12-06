@@ -420,7 +420,7 @@ Write-Host "Backup: $backupDirectory"
 Write-Host "Manifest: $manifestPath"
 if ($cockpitShortcutPath) { Write-Host "Chat cockpit shortcut: $cockpitShortcutPath" }
 if (-not $runtimeStarted) {
-    Write-Error "UPDATE_INSTALLED_RUNTIME_START_FAILED: $runtimeStartMessage. The new executable and backup are preserved. The service manager may have stopped only the child process it spawned after a failed startup; pre-existing and unrelated processes are not force-stopped."
+    Write-Host "ERROR: UPDATE_INSTALLED_RUNTIME_START_FAILED: $runtimeStartMessage. The new executable and backup are preserved. The service manager may have stopped only the child process it spawned after a failed startup; pre-existing and unrelated processes are not force-stopped."
     exit 3
 }
 Write-Host "DGM-MAT full runtime started and passed readiness. The chat cockpit remains a separate client and can now be opened."
