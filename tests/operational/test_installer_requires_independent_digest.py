@@ -55,4 +55,4 @@ def test_update_failure_messages_match_bounded_process_cleanup_behavior():
     assert "may have stopped only the child process it spawned" in script
     assert "No automatic process termination was attempted" not in launcher
     assert "A graceful shutdown may already have been requested" in launcher
-    assert "may terminate only the process-filho" in guide
+    assert "pode terminar apenas o processo-filho" in guide
