@@ -56,3 +56,12 @@ def test_update_failure_messages_match_bounded_process_cleanup_behavior():
     assert "No automatic process termination was attempted" not in launcher
     assert "A graceful shutdown may already have been requested" in launcher
     assert "pode terminar apenas o processo-filho" in guide
+
+
+def test_runtime_start_failure_reports_error_without_throwing_before_exit_code():
+    script = (ROOT / "scripts" / "install_windows_update.ps1").read_text(encoding="utf-8")
+    failure_block = script.split("if (-not $runtimeStarted) {", 1)[1].split("\n}", 1)[0]
+
+    assert 'Write-Host "ERROR: UPDATE_INSTALLED_RUNTIME_START_FAILED:' in failure_block
+    assert "Write-Error" not in failure_block
+    assert "exit 3" in failure_block
