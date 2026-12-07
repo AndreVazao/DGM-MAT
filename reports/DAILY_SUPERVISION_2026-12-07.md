@@ -118,8 +118,8 @@ A pesquisa de branches devolveu agora cinco refs visíveis: `main`, a branch fun
 A documentação operacional foi alinhada com a nova sequência: manifesto de recuperação antes do probe/arranque, continuação da procura de Python quando falta psutil, captura de exceções e encaminhamento explícito do código 3. Foi acrescentado teste de contrato documental.
 
 HEAD atual da PR #407: d589c6678d2be203f76fa7ac2cee419768ea7001 (21 commits ahead, 0 behind da main db7727d40dca5b48bc9a360826cbea32021b29d2; 6 ficheiros alterados). A CI foi novamente iniciada neste SHA:
-- Focused PR Validation #1079: os dois jobs (regressões afetadas e digest gate) terminaram com sucesso na última consulta.
-- Windows Executable Build #730: ainda em execução, na fase de instalação de dependências.
+- Focused PR Validation #1079: workflow SUCCESS; jobs de regressões afetadas e digest gate passaram.
+- Windows Executable Build #730: ainda em execução, job build (3.12) na fase Build Executable.
 - Não existe ainda artefacto novo confirmado para este HEAD.
 
 A revisão CodeRabbit existente continua a ser do HEAD anterior e não foi reexecutada após as correções. Os quatro findings foram tratados no código e os testes focados passaram; a revisão independente pós-fix permanece pendente.
