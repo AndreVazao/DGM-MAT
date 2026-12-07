@@ -98,3 +98,10 @@ def test_success_message_has_direct_cockpit_launch_fallback():
     launcher = (ROOT / "Install-DGM-MAT-Update.bat").read_text(encoding="utf-8")
     assert 'Open DGM-MAT Chat from the desktop shortcut when available.' in launcher
     assert '--cockpit-only' in launcher
+
+
+def test_windows_update_guide_documents_pre_start_manifest_and_python_probe():
+    guide = (ROOT / "docs" / "operations" / "WINDOWS_UPDATE_V1.md").read_text(encoding="utf-8")
+    assert "Antes de tentar iniciar o runtime, grava" in guide
+    assert "a procura continua" in guide
+    assert "O wrapper encaminha explicitamente esse código" in guide
