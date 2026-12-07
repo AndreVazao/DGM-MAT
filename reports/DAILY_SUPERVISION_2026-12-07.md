@@ -85,3 +85,29 @@ A issue #402 continua a registar a necessidade de confirmar proteção de `main`
 7. Manter #407 Draft até revisão independente e aceitação Windows real.
 
 **Conclusão:** os dois workflows da PR #407 passaram no HEAD atual e existe artefacto Windows associado. Isto valida CI/build, não instalação nem operação real. A missão funcional, runtime local, recuperação multi-IA, providers e DGM-HUB permanecem não verificados devido ao PC offline.
+
+
+---
+
+## Aditamento — continuação de engenharia, 2026-12-07
+
+Após a publicação deste relatório, foi concluída uma revisão CodeRabbit da PR #407 sobre o HEAD anterior `c7552af7b5bb17f61063af0dda8934869e038349`. A revisão registou quatro findings, dois Major e dois Minor. Os quatro foram confirmados diretamente no código e corrigidos na mesma PR:
+
+1. **Major — probe Python/psutil:** em Windows PowerShell 5.1, stderr do comando nativo podia ser promovido a erro terminante sob `$ErrorActionPreference = Stop`, impedindo a tentativa de candidatos Python seguintes. A preferência agora é temporariamente `Continue`, restaurada em `finally`, e a seleção usa o exit code capturado.
+2. **Major — manifesto e rollback:** o manifesto agora é persistido antes do probe/arranque do service manager. Exceções de arranque são capturadas e o resultado é registado; a cópia de segurança e o manifesto inicial ficam disponíveis para rollback.
+3. **Minor — código de saída 3:** o instalador interno devolve o código 3 como resultado; o wrapper captura-o e termina explicitamente com código 3, permitindo ao BAT apresentar as instruções de recuperação.
+4. **Minor — atalho do cockpit:** a mensagem de sucesso inclui uma alternativa de execução direta do cockpit com `--cockpit-only` caso o atalho não exista.
+
+Commits publicados na branch funcional:
+- `77e39224f1646a1cdd96d7f3657705bcefb72391`
+- `d9a42a6e76019b049bfc1bbb32aed6b136eaf22d`
+- `8631e34141d2669edf5f71cca2fbe9b96d5ec08a`
+- `182c7451feb3e5f5a62ea4fc73cca2b6f480f5b7`
+
+No HEAD `182c7451feb3e5f5a62ea4fc73cca2b6f480f5b7`, a PR #407 continua aberta em Draft, com 19 commits ahead e zero behind relativamente à main `db7727d40dca5b48bc9a360826cbea32021b29d2`. Os workflows Focused PR Validation #1078 e Windows Executable Build #729 foram iniciados; a validação focada já executou com sucesso os testes selecionados e o digest gate, mas os workflows ainda estavam em execução na última consulta. Não declarar CI 2/2 até ambos terminarem.
+
+A revisão CodeRabbit refere-se ao HEAD anterior; ainda não existe uma revisão independente pós-correção. Não houve merge, instalação local, alteração à main, execução de missão ou validação operacional no PC. O PC permanece fora de alcance nesta execução.
+
+A pesquisa de branches devolveu agora cinco refs visíveis: `main`, a branch funcional #407 e os relatórios de 3, 4 e 7 de dezembro. Isto atualiza o número de quatro refs indicado na observação anterior; não explica a discrepância histórica de 69 refs e não justifica qualquer eliminação/recriação. Issue #406 continua aberta para reconciliação com evidência histórica.
+
+**Estado:** correções de revisão publicadas; CI do novo HEAD em execução; revisão independente pós-fix, instalação Windows, runtime, missão read-only, providers, Vault e DGM-HUB continuam pendentes.
