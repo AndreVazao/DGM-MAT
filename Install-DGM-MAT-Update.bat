@@ -32,6 +32,7 @@ if not "%RESULT%"=="0" (
 
 echo.
 echo DGM-MAT update completed. Full runtime and queue-worker readiness passed.
-echo Open DGM-MAT Chat from the desktop shortcut when needed.
+echo Open DGM-MAT Chat from the desktop shortcut when available.
+echo If the shortcut is missing, run: "C:\ProgramasGodMode\DGM-MAT\installed\DGM-MAT.exe" --cockpit-only
 pause
 exit /b 0
