@@ -111,3 +111,17 @@ A revisão CodeRabbit refere-se ao HEAD anterior; ainda não existe uma revisão
 A pesquisa de branches devolveu agora cinco refs visíveis: `main`, a branch funcional #407 e os relatórios de 3, 4 e 7 de dezembro. Isto atualiza o número de quatro refs indicado na observação anterior; não explica a discrepância histórica de 69 refs e não justifica qualquer eliminação/recriação. Issue #406 continua aberta para reconciliação com evidência histórica.
 
 **Estado:** correções de revisão publicadas; CI do novo HEAD em execução; revisão independente pós-fix, instalação Windows, runtime, missão read-only, providers, Vault e DGM-HUB continuam pendentes.
+
+
+## Aditamento 2 — validação após as correções, 2026-12-07 11:10 UTC
+
+A documentação operacional foi alinhada com a nova sequência: manifesto de recuperação antes do probe/arranque, continuação da procura de Python quando falta psutil, captura de exceções e encaminhamento explícito do código 3. Foi acrescentado teste de contrato documental.
+
+HEAD atual da PR #407: d589c6678d2be203f76fa7ac2cee419768ea7001 (21 commits ahead, 0 behind da main db7727d40dca5b48bc9a360826cbea32021b29d2; 6 ficheiros alterados). A CI foi novamente iniciada neste SHA:
+- Focused PR Validation #1079: os dois jobs (regressões afetadas e digest gate) terminaram com sucesso na última consulta.
+- Windows Executable Build #730: ainda em execução, na fase de instalação de dependências.
+- Não existe ainda artefacto novo confirmado para este HEAD.
+
+A revisão CodeRabbit existente continua a ser do HEAD anterior e não foi reexecutada após as correções. Os quatro findings foram tratados no código e os testes focados passaram; a revisão independente pós-fix permanece pendente.
+
+A pesquisa de refs devolveu cinco branches visíveis, incluindo o relatório de 7/12. main continua em db7727d40dca5b48bc9a360826cbea32021b29d2. PR #407 permanece aberta em Draft, sem merge. PC offline; nenhuma instalação, missão, API local, Vault, provider ou DGM-HUB foi testado.
