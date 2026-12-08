@@ -71,3 +71,55 @@ Ligação DGM-MAT ↔ DGM-HUB, tráfego, pedidos, propostas, objeções, resulta
 **Concluído:** confirmação de Focused Validation #1079 e Windows Build #730 com SUCCESS no mesmo SHA `d589c667`; relatório versionado nesta branch.  
 **Pendente:** teste local, missão, self-update no PC, recuperação multi-IA, providers/agentes e DGM-HUB.  
 **Não executado:** merge, fecho de PR/issue, eliminação de branches/tags/repos, force-push/rebase/reset, alteração de main, credenciais, permissões ou controlos de segurança.
+
+
+---
+
+## Aditamento de supervisão — 2026-12-08, após publicação inicial
+
+**Hora da revalidação:** após 03:16 UTC. Este aditamento prevalece sobre os campos de HEAD, CI e artefacto indicados nas secções anteriores, que descreviam o estado anterior à publicação documental.
+
+### HEAD real da PR
+
+A consulta direta à PR #407 confirmou:
+- Estado: aberta, Draft, não integrada.
+- Base: `main` em `db7727d40dca5b48bc9a360826cbea32021b29d2`.
+- Branch: `feat/post-update-runtime-start-2026-12-02`.
+- HEAD documental: `3407883afb66e355d7186c7168e780447e7f0400`.
+- O commit `3407883` alterou documentação; não substituiu nem invalida o SHA funcional `d589c667` que recebeu os resultados anteriores.
+
+### CI no HEAD documental exato
+
+Consulta por SHA e evento `pull_request` devolveu:
+- Focused PR Validation **#1080 — SUCCESS**, run `47976890963`: https://github.com/AndreVazao/DGM-MAT/actions/runs/47976890963
+- Windows Executable Build **#731 — SUCCESS**, run `47976890816`: https://github.com/AndreVazao/DGM-MAT/actions/runs/47976890816
+
+Os dois workflows estão concluídos com sucesso no mesmo SHA `3407883`. Isto confirma CI e build para o HEAD documental atual; não demonstra instalação ou execução no PC.
+
+### Artefacto Windows correspondente
+
+O run #731 publicou:
+- Nome: `DGM-MAT-Windows-3.12-528e049`
+- Artifact ID: `16130527194`
+- Tamanho: `115528894` bytes
+- Digest Actions: `sha256:fd28cbeac162948d1268842a9241088fc7c145ae7e350a4c22f171483ac6d6f1`
+- Criado: `2026-12-08T03:16:19Z`
+- Expira: `2027-03-08T03:11:53Z`
+- SHA associado pelo próprio registo do artefacto: `3407883afb66e355d7186c7168e780447e7f0400`.
+
+O digest é o valor publicado pelo GitHub Actions. Não foi feito download nem hash local independente nesta execução; o artefacto não foi instalado.
+
+### Revisão independente — situação rigorosa
+
+A única submissão CodeRabbit consultada continua ancorada no commit antigo `b0eff03526b9347f31e5f911f77fba6b520ee44e`, de 6 de dezembro. Os quatro comentários permanecem sem resolução formal na interface de review; três aparecem como outdated e um continua marcado não outdated. A leitura do código atual confirma as correções descritas no histórico da PR (manifesto pré-arranque, probe Python com restauração da preferência PowerShell, propagação do código 3 e fallback do cockpit), mas isto não equivale a uma nova revisão independente do HEAD atual. Não foi possível confirmar uma nova revisão CodeRabbit pós-correção; a submissão anterior indica zero revisões incluídas restantes nessa janela.
+
+### Estado após esta revalidação
+
+- CI do HEAD `3407883`: **2/2 SUCCESS**.
+- Artefacto Windows para o mesmo SHA: **publicado**, digest Actions registado.
+- PR #407: continua **Draft**, aberta e sem merge.
+- Revisão independente pós-correções: **pendente**.
+- PC-Vazao-Anjos e validação operacional local: **pendentes / PC offline**.
+- Nenhuma instalação, missão, alteração de segurança, merge ou ação destrutiva foi executada.
+
+**Regra de aceitação mantida:** CI verde e artefacto publicado não substituem revisão independente adequada nem validação local de backup, atualização, readiness, fila, rollback e missão read-only.
