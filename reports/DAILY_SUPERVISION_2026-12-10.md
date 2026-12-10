@@ -65,3 +65,45 @@ Ligação e fluxo DGM-MAT ↔ DGM-HUB não foram testados nesta ronda devido à 
 - Confirmar proteção de `main` através de acesso autorizado ou configuração visível.
 - Retomar teste por provider e captura paginada apenas em sessões autenticadas, medindo cobertura e preservando proveniência.
 - Validar DGM-HUB sem mudar o modo configurado.
+
+
+---
+
+## Aditamento de revalidação — 10 dezembro 2026, 06:00 UTC
+
+Este aditamento atualiza o inventário e confirma o estado da PR após a publicação inicial. Não altera nem substitui as observações locais da ronda das 03:05 UTC.
+
+### Branches — paginação concluída
+
+A consulta inicial do relatório devolveu seis branches. A pesquisa posterior devolveu sete branches e a página seguinte, usando o cursor, não devolveu resultados adicionais:
+- `main`
+- `feat/post-update-runtime-start-2026-12-02`
+- `reports/daily-supervision-2026-12-03`
+- `reports/daily-supervision-2026-12-04`
+- `reports/daily-supervision-2026-12-07`
+- `reports/daily-supervision-2026-12-09`
+- `reports/daily-supervision-2026-12-10`
+
+A diferença face à contagem inicial corresponde à branch documental de 10/12, já publicada. Não houve eliminação ou recriação de branches. O inventário visível desta consulta ficou completo dentro da paginação devolvida, mas não resolve a discrepância histórica de refs referida na issue #406.
+
+### PR #407 e artefacto — confirmação adicional
+
+A PR foi reconsultada:
+- Continua aberta, Draft, não merged.
+- HEAD `5c11c066b3a2a9f85278c7b6f769713f2a5e9322`; base `main` em `db7727d40dca5b48bc9a360826cbea32021b29d2`.
+- Focused PR Validation #1081 — SUCCESS: https://github.com/AndreVazao/DGM-MAT/actions/runs/48002322986
+- Windows Executable Build #732 — SUCCESS: https://github.com/AndreVazao/DGM-MAT/actions/runs/48002322690
+- Artefacto Actions `DGM-MAT-Windows-3.12-d27bfd7`, ID `16141248319`, 115527475 bytes, digest `sha256:eb143a8776ec6ac0a185724cc047154ddf7224187c5a471f3cf70e737738ce68`, associado pelo registo ao mesmo SHA `5c11c066`.
+- O digest continua a ser apenas o valor publicado pelo Actions; sem download, hash independente ou instalação local.
+
+A descrição da PR foi atualizada com este estado e com a decisão de manter Draft. Não houve merge nem alterações ao código funcional nesta revalidação.
+
+### Revisão independente
+
+A submissão CodeRabbit permanece datada de 6/12 e ancorada no SHA antigo `b0eff03526b9347f31e5f911f77fba6b520ee44e`. Quatro threads continuam sem resolução formal: uma não outdated e três outdated. Não existe revisão pós-fix no HEAD atual. Esta condição continua a bloquear a passagem da PR para aceitação.
+
+### Limites operacionais
+
+PC-Vazao-Anjos permanece Offline conforme a supervisão inicial; nenhuma chamada local foi feita nesta revalidação. Não foram executados download/hash do artefacto, backup, update, rollback, missão read-only, testes de providers, recuperação de conversas ou ligação ao DGM-HUB. A classificação continua **VERIFICAÇÃO INCOMPLETA**.
+
+**Decisão:** PR #407 permanece Draft e sem merge até revisão independente atualizada e validação no Windows real.
