@@ -113,3 +113,12 @@ A leitura direta do ruleset `29224483` confirmou `required_approving_review_coun
 A PR #407 mantém-se Draft e sem merge no HEAD `5c11c066b3a2a9f85278c7b6f769713f2a5e9322`. Os workflows #1081 e #732 continuam SUCCESS no SHA exato. As quatro threads CodeRabbit continuam formalmente abertas (uma não outdated, três outdated); a revisão independente pós-fix não foi obtida. A leitura estática atual confirma o encaminhamento explícito do código 3 pelo wrapper e pelo BAT, mas não substitui reavaliação do comentário não outdated nem teste PowerShell real.
 
 **Decisão:** não integrar #407 nem #408 nesta ronda. A primeira aguarda revisão independente e aceitação Windows; a segunda é documental e ainda não apresenta os checks obrigatórios na consulta de check-runs. Nenhuma regra, permissão, branch ou dado local foi alterado.
+
+
+### Correção de estado após o aditamento — 11/12/2026
+
+A atualização do próprio relatório criou um novo HEAD na branch da PR #408. Reconsulta posterior confirmou:
+- PR #408 HEAD atual: `7ac326001d6d6d8f8f7b95337f55649ce874698f`; base main mantém-se `db7727d40dca5b48bc9a360826cbea32021b29d2`.
+- Check-runs para este SHA: **0** na consulta final. A observação anterior de CodeRabbit `skipped` correspondia ao HEAD anterior `ac3ee472` e não deve ser apresentada como check do HEAD atual.
+- Branches visíveis agora: **8**, incluindo `reports/daily-supervision-2026-12-11`; nenhuma branch apagada.
+- PR #408 continua documental e sem alteração funcional. Não integrar enquanto os checks exigidos pelo ruleset não forem avaliados e o estado de mergeability não estiver estabilizado.
