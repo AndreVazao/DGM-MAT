@@ -91,3 +91,25 @@ Ligação DGM-MAT ↔ DGM-HUB, fluxo de mensagens/contexto, propostas, objeçõe
 **Concluído:** inventário atual; confirmação do ruleset ativo Protect main; relatório versionado em branch própria e PR documental.  
 **Não verificado:** runtime local, missão funcional, instalação/update, providers, conversas e DGM-HUB.  
 **Não executado:** merge, fecho de PR/issue, eliminação/reescrita de refs, force-push/rebase/reset, alteração de credenciais, permissões ou controlos de segurança.
+
+
+---
+
+## Aditamento pós-publicação — PR #408 e validação documental
+
+**Momento da consulta:** 2026-12-11, após abertura da PR documental.
+
+- PR #408: https://github.com/AndreVazao/DGM-MAT/pull/408
+- Estado: OPEN, não Draft; mergeable reportado pelo GitHub; não integrada.
+- Branch: `reports/daily-supervision-2026-12-11`; HEAD `ac3ee47270af0e8aefdef40287c355bcc8397ac6`; base main `db7727d40dca5b48bc9a360826cbea32021b29d2`.
+- Diff: um ficheiro, 93 adições, zero remoções. Sem código funcional.
+- Check-runs do SHA: um check CodeRabbit com conclusão `skipped`; não foram devolvidos runs Focused PR Validation nem Windows Executable Build para este commit. Não declarar os checks obrigatórios satisfeitos com base no estado mergeable.
+- A PR #408 é documental; a PR #407 continua a única PR funcional acompanhada.
+
+### Regraset — detalhe de aprovação
+A leitura direta do ruleset `29224483` confirmou `required_approving_review_count: 0` e `required_review_thread_resolution: false`. Assim, não há aprovação humana obrigatória nem bloqueio por threads não resolvidas. Permanecem ativos os três checks obrigatórios, as regras de PR, bloqueio de eliminação e non-fast-forward, sem bypass actors e com `current_user_can_bypass: never`. A issue #402 continua aberta para decisão da política.
+
+### PR #407 — revisão
+A PR #407 mantém-se Draft e sem merge no HEAD `5c11c066b3a2a9f85278c7b6f769713f2a5e9322`. Os workflows #1081 e #732 continuam SUCCESS no SHA exato. As quatro threads CodeRabbit continuam formalmente abertas (uma não outdated, três outdated); a revisão independente pós-fix não foi obtida. A leitura estática atual confirma o encaminhamento explícito do código 3 pelo wrapper e pelo BAT, mas não substitui reavaliação do comentário não outdated nem teste PowerShell real.
+
+**Decisão:** não integrar #407 nem #408 nesta ronda. A primeira aguarda revisão independente e aceitação Windows; a segunda é documental e ainda não apresenta os checks obrigatórios na consulta de check-runs. Nenhuma regra, permissão, branch ou dado local foi alterado.
