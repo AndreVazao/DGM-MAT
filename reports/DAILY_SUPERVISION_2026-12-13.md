@@ -69,3 +69,42 @@
 6. Retomar DGM-HUB em modo read-only/Observer sem mudar o modo.
 
 **Conclusão:** GitHub acessível e estado de PRs/checks parcialmente confirmado. Runtime local e cadeia E2E permanecem não verificados. Nenhuma falha nova do runtime foi confirmada; a situação é de verificação incompleta, não de sucesso operacional.
+
+
+---
+
+## Aditamento de revalidação pós-publicação — 13/12/2026
+
+### 1. Inventário de branches — paginação concluída
+A pesquisa de branches foi continuada com o cursor devolvido na primeira página. A segunda página não devolveu resultados adicionais. Inventário completo observado nesta consulta: **9 branches**:
+- `main`
+- `feat/post-update-runtime-start-2026-12-02`
+- `reports/daily-supervision-2026-12-03`
+- `reports/daily-supervision-2026-12-04`
+- `reports/daily-supervision-2026-12-07`
+- `reports/daily-supervision-2026-12-09`
+- `reports/daily-supervision-2026-12-10`
+- `reports/daily-supervision-2026-12-11`
+- `reports/daily-supervision-2026-12-13`
+
+Nenhuma branch foi apagada ou reescrita. Isto fecha a paginação atual, mas não explica a discrepância histórica de 69 refs da issue #406.
+
+### 2. PRs e checks — SHA exatos
+- **#407:** OPEN, Draft, não merged, head `5c11c066b3a2a9f85278c7b6f769713f2a5e9322`, base main `db7727d40dca5b48bc9a360826cbea32021b29d2`. Reconsulta dos workflow runs confirmou Focused PR Validation #1081 SUCCESS e Windows Executable Build #732 SUCCESS no SHA exato. Artefacto ID `16141248319` e digest Actions permanecem os já registados; não foi descarregado, verificado localmente ou instalado.
+- Quatro threads CodeRabbit continuam não resolvidas: uma não outdated e três outdated. A única review submetida continua a ser CodeRabbit COMMENTED em 6/12, no contexto anterior; não há revisão independente pós-fix.
+- **#408:** OPEN, documental, um ficheiro, head `3f48abd02b18946f7fd8f32a8044b818f4f0d934`; sem código funcional. Os check-runs consultados para o SHA mostram apenas CodeRabbit `skipped`; não há workflows Focused/Windows confirmados.
+- **#409:** OPEN, documental, um ficheiro `reports/DAILY_SUPERVISION_2026-12-13.md`, 71 adições e zero remoções, head `11ea773aaa653961a7b8c23f4ca6373b09debfb2`; base main. Check-runs no SHA: CodeRabbit `skipped`; não foram encontrados workflow runs Focused/Windows. O endpoint de commit statuses apresenta um status Snyk `success`, mas isso não corresponde aos três contexts obrigatórios do ruleset. Portanto, não declarar os checks obrigatórios satisfeitos. PR #409 não foi integrada.
+
+### 3. Ruleset — reconsulta direta
+O ruleset `Protect main`, ID `29224483`, foi novamente consultado e continua `active` para `refs/heads/main`:
+- deletion e non-fast-forward bloqueados;
+- pull request exigida;
+- checks obrigatórios: `Windows installer digest gate`, `Compile and run only affected regressions`, `build (3.12)`;
+- `bypass_actors=[]`;
+- `required_approving_review_count=0` e `required_review_thread_resolution=false`.
+A issue #402 continua OPEN. Não foram alteradas regras, permissões ou bypass.
+
+### 4. Estado operacional
+PC-Vazao-Anjos continua reportado offline. Não foram usados comandos Desktop Commander, nem executados download, hash independente, backup, instalação, rollback, API local, sessão autenticada, fila/worker ou missão. Não existe mission_id nesta ronda. Providers, captura integral de conversas e DGM-HUB continuam não testados.
+
+**Decisão:** manter #407 Draft; não fazer merge. #408 e #409 são documentais e permanecem abertas; não integrar enquanto os contexts obrigatórios e o estado de revisão não estiverem efetivamente satisfeitos. Não criar nova PR funcional. Classificação: VERIFICAÇÃO INCOMPLETA.
