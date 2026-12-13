@@ -108,3 +108,8 @@ A issue #402 continua OPEN. Não foram alteradas regras, permissões ou bypass.
 PC-Vazao-Anjos continua reportado offline. Não foram usados comandos Desktop Commander, nem executados download, hash independente, backup, instalação, rollback, API local, sessão autenticada, fila/worker ou missão. Não existe mission_id nesta ronda. Providers, captura integral de conversas e DGM-HUB continuam não testados.
 
 **Decisão:** manter #407 Draft; não fazer merge. #408 e #409 são documentais e permanecem abertas; não integrar enquanto os contexts obrigatórios e o estado de revisão não estiverem efetivamente satisfeitos. Não criar nova PR funcional. Classificação: VERIFICAÇÃO INCOMPLETA.
+
+
+### Correção final do SHA da PR #409
+
+O aditamento anterior atualizou o ficheiro e, por consequência, avançou o HEAD da PR. A consulta posterior ao novo HEAD `7dd8da1e359f0309e46883c5e209bcbf13970402` devolveu zero workflow runs e zero check-runs. O status externo `security/snyk (andrevazao)` está `success`, mas não é um dos três contexts obrigatórios do ruleset. Assim, os checks obrigatórios de #409 continuam sem confirmação no HEAD atual. Esta PR permanece aberta, documental e sem merge.
