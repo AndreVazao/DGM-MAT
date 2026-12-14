@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from importlib.util import find_spec
 import json
 import os
 import socket
@@ -13,7 +14,7 @@ from pathlib import Path
 
 
 def _installed_module_origin(module_name: str) -> Path:
-    spec = importlib.util.find_spec(module_name)
+    spec = find_spec(module_name)
     assert spec is not None, f"{module_name} is not installed"
     assert spec.origin, f"{module_name} has no concrete package origin"
     origin = Path(spec.origin).resolve()
