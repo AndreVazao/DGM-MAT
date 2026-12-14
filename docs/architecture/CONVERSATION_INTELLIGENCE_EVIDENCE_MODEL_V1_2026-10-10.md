@@ -116,3 +116,22 @@ The knowledge store now has a separate `VerifiedFact` record for point-in-time t
 - A successful CI workflow is evidence only for its recorded commit/workflow. It cannot be used to assert that a local runtime is healthy. Runtime observations require a separately identified runtime probe.
 
 This is a persistence primitive only. It does not infer facts, mark old facts current forever, create operator decisions, or expose a new API/UI. Human review and current-state reconciliation remain separate steps.
+
+
+## Verified reality trust boundary and schema v2 — 2026-12-14
+
+The \`VerifiedFact\` store validates internal shape and cross-reference consistency only. It does **not** call GitHub, resolve commit/run identifiers, execute a runtime probe, inspect a file, or authenticate \`verified_by\`. A caller can still fabricate a mutually consistent source reference and evidence string. This is not a cryptographic or external attestation boundary.
+
+Only a trusted operator workflow or trusted evidence adapter that independently retrieved the source and verified the result may call \`save_verified_fact\`. Conversation text, model output, and untrusted callers must not be allowed to invoke it directly. The \`verified_by\` value is attribution metadata supplied by that trusted caller, not an authenticated identity.
+
+The store rejects inconsistent provenance laundering by requiring source-specific reference formats and evidence links:
+- Git commits bind \`source_ref\` to the same SHA and require that SHA in evidence.
+- Workflow/test runs bind a canonical run reference and the full source commit SHA in evidence.
+- File snapshots bind the file reference and digest in evidence.
+- Runtime probes require a canonical mission ID and a probe-specific evidence reference; a placeholder such as \`mission:1\` is rejected.
+
+Schema version 2 uses \`PRAGMA user_version\`. A v1 database is upgraded additively while preserving existing records. Existing \`verified_facts\` and \`verified_fact_history\` tables are checked before \`CREATE TABLE IF NOT EXISTS\`; an incompatible pre-existing table causes a clear \`RuntimeError\` rather than silent reuse. Newer schema versions are rejected. This migration adds the verified-fact tables and does not rewrite legacy intent/decision records.
+
+Timestamps are normalized to UTC with fixed microsecond precision before persistence and ordering. Future timestamps are rejected. A successor cannot be observed before its predecessor. \`BEGIN IMMEDIATE\` serializes writes so concurrent exact retries remain idempotent and conflicting mutations are rejected cleanly.
+
+The added negative tests cover source laundering and SHA/evidence binding, malformed digests and evidence types, strict confidence/limit/supersedes types, timestamp and supersession chronology, same-second ordering, runtime mission shape, file/test source types, concurrent writes, and legacy/incompatible schema handling.
