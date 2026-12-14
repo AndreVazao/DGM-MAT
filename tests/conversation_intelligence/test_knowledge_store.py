@@ -596,7 +596,7 @@ def test_verified_fact_rejects_provenance_laundering_and_unbound_sources(tmp_pat
             verified_by="automation:github-actions", evidence=["workflow:98765"]))
 
 
-@pytest.mark.parametrize("bad_sha", ["z" * 40, "a" * 39, "a" * 65, "not-a-sha"])
+@pytest.mark.parametrize("bad_sha", ["z" * 40, "z" * 64, "a" * 39, "a" * 65, "not-a-sha"])
 def test_verified_fact_rejects_invalid_sha_for_runtime_source(tmp_path, bad_sha):
     store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
     with pytest.raises(ValueError, match="source_sha must be a full"):
@@ -751,3 +751,15 @@ def test_knowledge_store_upgrades_legacy_schema_and_fails_closed_on_incompatible
         db.execute("PRAGMA user_version=1")
     with pytest.raises(RuntimeError, match="incompatible verified_facts schema"):
         ConversationKnowledgeStore(incompatible)
+
+
+def test_verified_fact_rejects_sha_that_does_not_match_commit_reference(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="same source_sha"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-sha-mismatch", subject="DGM-MAT", statement="Wrong digest",
+            scope="repository", source_type="git_commit",
+            source_ref="https://github.com/AndreVazao/DGM-MAT/commit/" + "a" * 40,
+            source_sha="b" * 40, observed_at="2026-12-14T09:00:00Z",
+            verified_at="2026-12-14T09:00:01Z", verified_by="operator",
+            evidence=["commit:" + "b" * 40]))
