@@ -48,7 +48,7 @@ def test_intents_proposals_decisions_and_relations_survive_reopen(tmp_path):
     assert reopened.list_relations("conv-3")[0]["relation_type"] == "continues"
     assert reopened.summary() == {
         "intents": 1, "proposals": 1, "decisions": 1, "relations": 1,
-        "review_tasks": 0, "review_tasks_open": 0,
+        "review_tasks": 0, "review_tasks_open": 0, "verified_facts": 0,
     }
 
 
