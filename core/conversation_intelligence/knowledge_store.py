@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-import re
 from typing import Any
 
 from .models import AIProposal, ConversationRelation, UserDecision, UserIntent, VerifiedFact
@@ -620,6 +620,8 @@ class ConversationKnowledgeStore:
             raise ValueError("verified-fact timestamps must include an explicit timezone")
         if verified_time < observed_time:
             raise ValueError("verified_at cannot precede observed_at")
+        observed_at_utc = observed_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        verified_at_utc = verified_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         payload = {
             "fact_id": fact.fact_id,
             "subject": fact.subject,
@@ -628,8 +630,8 @@ class ConversationKnowledgeStore:
             "source_type": fact.source_type,
             "source_ref": fact.source_ref,
             "source_sha": fact.source_sha,
-            "observed_at": fact.observed_at,
-            "verified_at": fact.verified_at,
+            "observed_at": observed_at_utc,
+            "verified_at": verified_at_utc,
             "verified_by": fact.verified_by,
             "evidence": fact.evidence,
             "supersedes": fact.supersedes,
@@ -663,7 +665,7 @@ class ConversationKnowledgeStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 fact.fact_id, fact.subject, fact.statement, fact.scope, fact.source_type,
-                fact.source_ref, fact.source_sha, fact.observed_at, fact.verified_at,
+                fact.source_ref, fact.source_sha, observed_at_utc, verified_at_utc,
                 fact.verified_by, self._json(fact.evidence), self._json(fact.supersedes),
                 fact.confidence, now, self.SCHEMA_VERSION,
             ))
