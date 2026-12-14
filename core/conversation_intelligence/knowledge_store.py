@@ -594,6 +594,15 @@ class ConversationKnowledgeStore:
         allowed_sources = {"git_commit", "workflow_run", "test_run", "runtime_probe", "file_snapshot"}
         if fact.source_type not in allowed_sources:
             raise ValueError("verified facts require technical evidence, not conversation or AI sources")
+        expected_scope = {
+            "git_commit": "repository",
+            "file_snapshot": "repository",
+            "workflow_run": "ci",
+            "test_run": "test",
+            "runtime_probe": "runtime",
+        }[fact.source_type]
+        if fact.scope != expected_scope:
+            raise ValueError("verified-fact scope must match its technical evidence source")
         if fact.source_type in {"git_commit", "workflow_run", "test_run", "file_snapshot"}:
             if not isinstance(fact.source_sha, str) or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", fact.source_sha):
                 raise ValueError("repository, CI, test and file-snapshot facts require a full commit or content SHA")
@@ -605,6 +614,12 @@ class ConversationKnowledgeStore:
             raise ValueError("supersedes must contain unique prior fact IDs")
         self._validate_iso_timestamp(fact.observed_at, "observed_at")
         self._validate_iso_timestamp(fact.verified_at, "verified_at")
+        observed_time = datetime.fromisoformat(fact.observed_at.replace("Z", "+00:00"))
+        verified_time = datetime.fromisoformat(fact.verified_at.replace("Z", "+00:00"))
+        if observed_time.tzinfo is None or verified_time.tzinfo is None:
+            raise ValueError("verified-fact timestamps must include an explicit timezone")
+        if verified_time < observed_time:
+            raise ValueError("verified_at cannot precede observed_at")
         payload = {
             "fact_id": fact.fact_id,
             "subject": fact.subject,
@@ -633,8 +648,13 @@ class ConversationKnowledgeStore:
                     return
                 raise ValueError("Verified facts are immutable; record a new fact_id for a new observation")
             for previous_id in fact.supersedes:
-                if db.execute("SELECT 1 FROM verified_facts WHERE fact_id=?", (previous_id,)).fetchone() is None:
+                previous = db.execute(
+                    "SELECT subject, scope FROM verified_facts WHERE fact_id=?", (previous_id,)
+                ).fetchone()
+                if previous is None:
                     raise ValueError("superseded verified fact does not exist")
+                if previous["subject"] != fact.subject or previous["scope"] != fact.scope:
+                    raise ValueError("a verified fact can only supersede an observation for the same subject and scope")
             db.execute("""
                 INSERT INTO verified_facts (
                     fact_id, subject, statement, scope, source_type, source_ref, source_sha,
