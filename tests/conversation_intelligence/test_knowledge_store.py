@@ -565,7 +565,7 @@ def test_verified_fact_timestamps_are_normalized_to_utc(tmp_path):
     ))
     saved = store.get_verified_fact("fact-offset-time")
     assert saved["observed_at"] == "2026-12-14T10:00:00.000000Z"
-    assert saved["verified_at"] == "2026-12-14T10:01:00Z"
+    assert saved["verified_at"] == "2026-12-14T10:01:00.000000Z"
 
 
 def _valid_runtime_fact(**overrides):
