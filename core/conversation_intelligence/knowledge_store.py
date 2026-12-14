@@ -22,6 +22,20 @@ class ConversationKnowledgeStore:
             current_version = int(db.execute("PRAGMA user_version").fetchone()[0])
             if current_version > self.SCHEMA_VERSION:
                 raise RuntimeError(f"knowledge-store schema {current_version} is newer than supported {self.SCHEMA_VERSION}")
+            existing_tables = {
+                row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "verified_facts" in existing_tables:
+                existing_columns = {row["name"] for row in db.execute("PRAGMA table_info(verified_facts)").fetchall()}
+                required_columns = {"fact_id", "subject", "statement", "scope", "source_type", "source_ref", "source_sha",
+                    "observed_at", "verified_at", "verified_by", "evidence_json", "supersedes_json", "confidence",
+                    "created_at", "schema_version"}
+                if not required_columns.issubset(existing_columns):
+                    raise RuntimeError("incompatible verified_facts schema; refusing silent IF NOT EXISTS reuse")
+            if "verified_fact_history" in existing_tables:
+                history_columns = {row["name"] for row in db.execute("PRAGMA table_info(verified_fact_history)").fetchall()}
+                if not {"event_no", "fact_id", "event_type", "payload_json", "created_at"}.issubset(history_columns):
+                    raise RuntimeError("incompatible verified_fact_history schema; refusing silent reuse")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS user_intents (
                     intent_id TEXT PRIMARY KEY,
