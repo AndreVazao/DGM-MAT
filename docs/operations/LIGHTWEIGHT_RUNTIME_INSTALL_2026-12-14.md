@@ -40,8 +40,9 @@ For an offline installation, pre-populate a local wheelhouse/cache on a connecte
 `tests/installation/test_clean_lightweight_runtime_install.py` runs in a fresh GitHub Actions Python 3.12 environment after installing only `requirements/runtime.txt` plus pytest. It:
 1. Confirms all three satellite packages resolve from the installed environment, not sibling checkouts or `DGM_*_PATH` fallbacks.
 2. Imports `core.runtime.runtime` and `core.api.api_server`.
-3. Starts the real FastAPI app bound to `127.0.0.1` on an ephemeral local port.
-4. Requires an actual HTTP 200 from `/health` with the expected service payload.
-5. Disables optional USB and public-reference background workers for this bounded health probe; it does not claim that those optional workers or the full runtime mission system were E2E validated.
+3. Collects all DGM-MAT `tests/contracts` tests successfully (17 tests across eight files, including agent and connector boundary tests).
+4. Starts the real FastAPI app bound to `127.0.0.1` on an ephemeral local port.
+5. Requires an actual HTTP 200 from `/health` with the expected service payload.
+6. Disables optional USB and public-reference background workers for this bounded health probe; it does not claim that those optional workers or the full runtime mission system were E2E validated.
 
 The CI job uses only read permission and public repositories. It does not configure credentials, alter permissions, or access the operator's PC.
