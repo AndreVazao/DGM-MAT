@@ -623,6 +623,8 @@ class ConversationKnowledgeStore:
         evidence_text = "\n".join(evidence).lower()
         source_ref = fact.source_ref.strip()
         if fact.source_type == "git_commit":
+            if source_sha is None:
+                raise ValueError("repository, CI, test and file-snapshot facts require a full commit or content SHA")
             match = re.search(r"/commit/([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$", source_ref)
             if not match or source_sha != match.group(1).lower():
                 raise ValueError("git_commit source_ref must identify the same source_sha")
