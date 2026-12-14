@@ -4,9 +4,10 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any
 
-from .models import AIProposal, ConversationRelation, UserDecision, UserIntent
+from .models import AIProposal, ConversationRelation, UserDecision, UserIntent, VerifiedFact
 
 
 class ConversationKnowledgeStore:
@@ -59,6 +60,35 @@ class ConversationKnowledgeStore:
                     updated_at TEXT NOT NULL,
                     schema_version INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS verified_facts (
+                    fact_id TEXT PRIMARY KEY,
+                    subject TEXT NOT NULL,
+                    statement TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK(scope IN ('repository','ci','test','runtime')),
+                    source_type TEXT NOT NULL CHECK(source_type IN ('git_commit','workflow_run','test_run','runtime_probe','file_snapshot')),
+                    source_ref TEXT NOT NULL,
+                    source_sha TEXT,
+                    observed_at TEXT NOT NULL,
+                    verified_at TEXT NOT NULL,
+                    verified_by TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    supersedes_json TEXT NOT NULL,
+                    confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
+                    created_at TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS verified_fact_history (
+                    event_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL CHECK(event_type IN ('recorded')),
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(fact_id) REFERENCES verified_facts(fact_id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_verified_facts_scope
+                    ON verified_facts(scope, observed_at);
+                CREATE INDEX IF NOT EXISTS ix_verified_fact_history_id
+                    ON verified_fact_history(fact_id, event_no);
                 CREATE TABLE IF NOT EXISTS conversation_relations (
                     relation_id TEXT PRIMARY KEY,
                     source_conversation_id TEXT NOT NULL,
@@ -539,6 +569,121 @@ class ConversationKnowledgeStore:
             row["reviewed_by_user"] = bool(row["reviewed_by_user"])
         return rows
 
+    @staticmethod
+    def _validate_iso_timestamp(value: str, field_name: str) -> None:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} is required")
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be an ISO-8601 timestamp") from exc
+
+    def save_verified_fact(self, fact: VerifiedFact) -> None:
+        """Append a point-in-time verified observation; never rewrite an existing fact."""
+        required = {
+            "fact_id": fact.fact_id,
+            "subject": fact.subject,
+            "statement": fact.statement,
+            "source_ref": fact.source_ref,
+            "verified_by": fact.verified_by,
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in required.values()):
+            raise ValueError("fact_id, subject, statement, source_ref and verified_by are required")
+        if fact.scope not in {"repository", "ci", "test", "runtime"}:
+            raise ValueError("unsupported verified-fact scope")
+        allowed_sources = {"git_commit", "workflow_run", "test_run", "runtime_probe", "file_snapshot"}
+        if fact.source_type not in allowed_sources:
+            raise ValueError("verified facts require technical evidence, not conversation or AI sources")
+        if fact.source_type in {"git_commit", "workflow_run", "test_run", "file_snapshot"}:
+            if not isinstance(fact.source_sha, str) or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", fact.source_sha):
+                raise ValueError("repository, CI, test and file-snapshot facts require a full commit or content SHA")
+        if not fact.evidence or any(not isinstance(item, str) or not item.strip() for item in fact.evidence):
+            raise ValueError("verified facts require non-empty evidence references")
+        if not 0 <= fact.confidence <= 1:
+            raise ValueError("confidence must be between 0 and 1")
+        if len(set(fact.supersedes)) != len(fact.supersedes) or fact.fact_id in fact.supersedes:
+            raise ValueError("supersedes must contain unique prior fact IDs")
+        self._validate_iso_timestamp(fact.observed_at, "observed_at")
+        self._validate_iso_timestamp(fact.verified_at, "verified_at")
+        payload = {
+            "fact_id": fact.fact_id,
+            "subject": fact.subject,
+            "statement": fact.statement,
+            "scope": fact.scope,
+            "source_type": fact.source_type,
+            "source_ref": fact.source_ref,
+            "source_sha": fact.source_sha,
+            "observed_at": fact.observed_at,
+            "verified_at": fact.verified_at,
+            "verified_by": fact.verified_by,
+            "evidence": fact.evidence,
+            "supersedes": fact.supersedes,
+            "confidence": fact.confidence,
+        }
+        now = self._now()
+        with self._connect() as db:
+            existing = db.execute("SELECT * FROM verified_facts WHERE fact_id=?", (fact.fact_id,)).fetchone()
+            if existing is not None:
+                saved = dict(existing)
+                saved["evidence"] = json.loads(saved.pop("evidence_json"))
+                saved["supersedes"] = json.loads(saved.pop("supersedes_json"))
+                saved.pop("created_at", None)
+                saved.pop("schema_version", None)
+                if saved == payload:
+                    return
+                raise ValueError("Verified facts are immutable; record a new fact_id for a new observation")
+            for previous_id in fact.supersedes:
+                if db.execute("SELECT 1 FROM verified_facts WHERE fact_id=?", (previous_id,)).fetchone() is None:
+                    raise ValueError("superseded verified fact does not exist")
+            db.execute("""
+                INSERT INTO verified_facts (
+                    fact_id, subject, statement, scope, source_type, source_ref, source_sha,
+                    observed_at, verified_at, verified_by, evidence_json, supersedes_json,
+                    confidence, created_at, schema_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                fact.fact_id, fact.subject, fact.statement, fact.scope, fact.source_type,
+                fact.source_ref, fact.source_sha, fact.observed_at, fact.verified_at,
+                fact.verified_by, self._json(fact.evidence), self._json(fact.supersedes),
+                fact.confidence, now, self.SCHEMA_VERSION,
+            ))
+            db.execute("""
+                INSERT INTO verified_fact_history (fact_id, event_type, payload_json, created_at)
+                VALUES (?, 'recorded', ?, ?)
+            """, (fact.fact_id, self._json(payload), now))
+
+    def get_verified_fact(self, fact_id: str) -> dict | None:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM verified_facts WHERE fact_id=?", (fact_id,)).fetchone()
+        return self._row(row)
+
+    def list_verified_facts(self, scope: str | None = None, limit: int = 100) -> list[dict]:
+        if not 1 <= limit <= 500:
+            raise ValueError("verified-fact limit must be between 1 and 500")
+        query = "SELECT * FROM verified_facts"
+        params: tuple = ()
+        if scope is not None:
+            if scope not in {"repository", "ci", "test", "runtime"}:
+                raise ValueError("unsupported verified-fact scope")
+            query += " WHERE scope=?"
+            params = (scope,)
+        query += " ORDER BY observed_at DESC, fact_id LIMIT ?"
+        params = (*params, limit)
+        with self._connect() as db:
+            rows = db.execute(query, params).fetchall()
+        return [self._row(row) or {} for row in rows]
+
+    def verified_fact_history(self, fact_id: str) -> list[dict]:
+        with self._connect() as db:
+            rows = db.execute("""
+                SELECT event_no, fact_id, event_type, payload_json, created_at
+                FROM verified_fact_history WHERE fact_id=? ORDER BY event_no
+            """, (fact_id,)).fetchall()
+        return [
+            {**dict(row), "payload": json.loads(row["payload_json"])}
+            for row in rows
+        ]
+
     def create_review_task(
         self, *, task_id: str, item_type: str, item_id: str, reason: str,
         evidence: list[str] | None = None,
@@ -590,6 +735,7 @@ class ConversationKnowledgeStore:
                 ("user_decisions", "decisions"),
                 ("conversation_relations", "relations"),
                 ("review_tasks", "review_tasks"),
+                ("verified_facts", "verified_facts"),
             ):
                 rows = db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
                 result[prefix] = int(rows["n"])
