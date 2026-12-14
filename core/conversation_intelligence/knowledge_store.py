@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -659,10 +660,10 @@ class ConversationKnowledgeStore:
         required = {"fact_id": fact.fact_id, "subject": fact.subject, "statement": fact.statement, "source_ref": fact.source_ref, "verified_by": fact.verified_by}
         if any(type(value) is not str or not value.strip() for value in required.values()):
             raise ValueError("fact_id, subject, statement, source_ref and verified_by must be non-empty strings")
-        if fact.scope not in {"repository", "ci", "test", "runtime"}:
+        if type(fact.scope) is not str or fact.scope not in {"repository", "ci", "test", "runtime"}:
             raise ValueError("unsupported verified-fact scope")
         expected_scope = {"git_commit": "repository", "file_snapshot": "repository", "workflow_run": "ci", "test_run": "test", "runtime_probe": "runtime"}
-        if fact.source_type not in expected_scope:
+        if type(fact.source_type) is not str or fact.source_type not in expected_scope:
             raise ValueError("verified facts require technical evidence, not conversation or AI sources")
         if fact.scope != expected_scope[fact.source_type]:
             raise ValueError("verified-fact scope must match its technical evidence source")
@@ -672,7 +673,7 @@ class ConversationKnowledgeStore:
             raise ValueError("supersedes must contain unique prior fact IDs and cannot reference itself")
         if type(fact.confidence) not in {int, float} or not 0 <= fact.confidence <= 1:
             raise ValueError("confidence must be a numeric value between 0 and 1 (bool is not accepted)")
-        if isinstance(fact.confidence, float) and not __import__("math").isfinite(fact.confidence):
+        if isinstance(fact.confidence, float) and not math.isfinite(fact.confidence):
             raise ValueError("confidence must be finite")
         source_sha = self._validate_verified_source(fact)
         observed_time, observed_at_utc = self._normalize_iso_timestamp(fact.observed_at, "observed_at")
