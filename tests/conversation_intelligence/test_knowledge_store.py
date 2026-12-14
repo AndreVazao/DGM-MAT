@@ -393,7 +393,7 @@ def test_verified_fact_is_persisted_with_technical_provenance_and_is_not_a_decis
         source_ref="https://github.com/AndreVazao/DGM-MAT/actions/runs/48002322690",
         source_sha="a" * 40,
         observed_at="2026-12-08T06:30:20Z",
-        verified_at="2026-12-14T11:00:00Z",
+        verified_at="2026-12-14T10:00:00Z",
         verified_by="automation:github-actions",
         evidence=["workflow:48002322690", "commit:" + "a" * 40],
         confidence=1.0,
@@ -490,11 +490,11 @@ def test_verified_fact_requires_valid_timestamps_evidence_and_bounded_queries(tm
         statement="Observed state",
         scope="runtime",
         source_type="runtime_probe",
-        source_ref="mission:1",
+        source_ref="mission:read-only-invalid",
         observed_at="not-a-date",
         verified_at="2026-12-14T10:00:00Z",
         verified_by="operator",
-        evidence=["mission:1#probe"],
+        evidence=["mission:read-only-invalid#probe:/health"],
     )
     with pytest.raises(ValueError, match="ISO-8601"):
         store.save_verified_fact(invalid)
@@ -566,3 +566,188 @@ def test_verified_fact_timestamps_are_normalized_to_utc(tmp_path):
     saved = store.get_verified_fact("fact-offset-time")
     assert saved["observed_at"] == "2026-12-14T10:00:00Z"
     assert saved["verified_at"] == "2026-12-14T10:01:00Z"
+
+
+def _valid_runtime_fact(**overrides):
+    values = dict(fact_id="fact-runtime-valid", subject="DGM-MAT local API",
+        statement="A read-only health probe returned HTTP 200.", scope="runtime",
+        source_type="runtime_probe", source_ref="mission:read-only-valid-001",
+        observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+        verified_by="operator", evidence=["mission:read-only-valid-001#probe:/health"])
+    values.update(overrides)
+    return VerifiedFact(**values)
+
+
+def test_verified_fact_rejects_provenance_laundering_and_unbound_sources(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    sha = "e" * 40
+    with pytest.raises(ValueError, match="source_ref must identify"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-laundered-chat", subject="DGM-MAT", statement="Conversation claim",
+            scope="repository", source_type="git_commit", source_ref="conversation:chatgpt/123",
+            source_sha=sha, observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+            verified_by="operator", evidence=["conversation:chatgpt/123#message:1", "commit:" + sha]))
+    with pytest.raises(ValueError, match="bind the run"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-unbound-run", subject="DGM-MAT CI", statement="Workflow passed",
+            scope="ci", source_type="workflow_run",
+            source_ref="https://github.com/AndreVazao/DGM-MAT/actions/runs/98765", source_sha=sha,
+            observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+            verified_by="automation:github-actions", evidence=["workflow:98765"]))
+
+
+@pytest.mark.parametrize("bad_sha", ["z" * 40, "a" * 39, "a" * 65, "not-a-sha"])
+def test_verified_fact_rejects_invalid_sha_for_runtime_source(tmp_path, bad_sha):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="source_sha must be a full"):
+        store.save_verified_fact(_valid_runtime_fact(source_sha=bad_sha))
+
+
+@pytest.mark.parametrize("bad_value", ["workflow:123", "", None, ["ok", 3]])
+def test_verified_fact_requires_evidence_list_of_nonempty_strings(tmp_path, bad_value):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match=r"evidence must be a non-empty list\[str\]"):
+        store.save_verified_fact(_valid_runtime_fact(evidence=bad_value))
+
+
+@pytest.mark.parametrize("bad_value", [True, False, "0.5", "1", None, float("nan"), float("inf")])
+def test_verified_fact_confidence_requires_finite_numeric_not_bool(tmp_path, bad_value):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="confidence must be"):
+        store.save_verified_fact(_valid_runtime_fact(confidence=bad_value))
+
+
+@pytest.mark.parametrize("bad_limit", [True, False, "10", 1.5, None, 0, 501])
+def test_verified_fact_query_limit_requires_integer(tmp_path, bad_limit):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        store.list_verified_facts(limit=bad_limit)
+
+
+@pytest.mark.parametrize("bad_supersedes", ["fact-runtime-1", ["fact-runtime-1", 3], None])
+def test_verified_fact_supersedes_requires_list_of_strings(tmp_path, bad_supersedes):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match=r"supersedes must be a list\[str\]"):
+        store.save_verified_fact(_valid_runtime_fact(supersedes=bad_supersedes))
+
+
+def test_verified_fact_rejects_missing_duplicate_self_and_early_supersession(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    predecessor = _valid_runtime_fact(fact_id="fact-runtime-predecessor",
+        observed_at="2026-12-14T08:00:00Z", verified_at="2026-12-14T08:00:01Z")
+    store.save_verified_fact(predecessor)
+    with pytest.raises(ValueError, match="does not exist"):
+        store.save_verified_fact(_valid_runtime_fact(fact_id="fact-missing", supersedes=["missing-fact"]))
+    with pytest.raises(ValueError, match="unique prior"):
+        store.save_verified_fact(_valid_runtime_fact(fact_id="fact-duplicate",
+            supersedes=[predecessor.fact_id, predecessor.fact_id]))
+    with pytest.raises(ValueError, match="unique prior"):
+        store.save_verified_fact(_valid_runtime_fact(fact_id="fact-self", supersedes=["fact-self"]))
+    with pytest.raises(ValueError, match="cannot precede its predecessor"):
+        store.save_verified_fact(_valid_runtime_fact(fact_id="fact-early-successor",
+            observed_at="2026-12-14T07:59:59Z", verified_at="2026-12-14T08:00:00Z",
+            supersedes=[predecessor.fact_id]))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("observed_at", "2026-12-14T09:00:00"),
+    ("verified_at", "2026-12-14T09:00:01"),
+])
+def test_verified_fact_rejects_naive_timestamps(tmp_path, field, value):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="explicit timezone"):
+        store.save_verified_fact(_valid_runtime_fact(**{field: value}))
+
+
+def test_verified_fact_rejects_future_timestamps(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="cannot be in the future"):
+        store.save_verified_fact(_valid_runtime_fact(
+            observed_at="2999-01-01T00:00:00Z", verified_at="2999-01-01T00:00:01Z"))
+
+
+def test_verified_fact_normalizes_sha_case_and_fixed_timestamp_precision(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    sha = "F" * 40
+    fact = VerifiedFact(fact_id="fact-normalized", subject="DGM-MAT", statement="Commit checked",
+        scope="repository", source_type="git_commit",
+        source_ref="https://github.com/AndreVazao/DGM-MAT/commit/" + sha, source_sha=sha,
+        observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+        verified_by="operator", evidence=["commit:" + sha.lower()])
+    store.save_verified_fact(fact)
+    assert store.get_verified_fact(fact.fact_id)["source_sha"] == sha.lower()
+    store.save_verified_fact(VerifiedFact(**{**fact.__dict__, "source_sha": sha.lower()}))
+    assert len(store.verified_fact_history(fact.fact_id)) == 1
+    assert store.get_verified_fact(fact.fact_id)["observed_at"] == "2026-12-14T09:00:00.000000Z"
+
+
+def test_verified_fact_ordering_is_stable_within_same_second(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    early = _valid_runtime_fact(fact_id="fact-order-early",
+        observed_at="2026-12-14T09:00:00.100000Z", verified_at="2026-12-14T09:00:00.200000Z")
+    late = _valid_runtime_fact(fact_id="fact-order-late",
+        observed_at="2026-12-14T09:00:00.900000Z", verified_at="2026-12-14T09:00:00.950000Z")
+    store.save_verified_fact(early)
+    store.save_verified_fact(late)
+    assert [item["fact_id"] for item in store.list_verified_facts()] == [late.fact_id, early.fact_id]
+
+
+def test_verified_fact_accepts_file_snapshot_and_test_run_with_bound_evidence(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    sha = "f" * 40
+    store.save_verified_fact(VerifiedFact(fact_id="fact-file", subject="config",
+        statement="Snapshot recorded", scope="repository", source_type="file_snapshot",
+        source_ref="file:config/settings.toml", source_sha=sha,
+        observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+        verified_by="operator", evidence=["file:config/settings.toml", "sha256:" + sha]))
+    store.save_verified_fact(VerifiedFact(fact_id="fact-test", subject="unit suite",
+        statement="Test run passed", scope="test", source_type="test_run",
+        source_ref="test-run:pytest-20261214-001", source_sha=sha,
+        observed_at="2026-12-14T09:00:00Z", verified_at="2026-12-14T09:00:01Z",
+        verified_by="automation:pytest", evidence=["test-run:pytest-20261214-001", "commit:" + sha]))
+    assert store.get_verified_fact("fact-file") is not None
+    assert store.get_verified_fact("fact-test") is not None
+
+
+def _save_expect_immutable(store, fact):
+    try:
+        store.save_verified_fact(fact)
+    except ValueError as exc:
+        assert "immutable" in str(exc)
+        return "immutable"
+    raise AssertionError("mutation must be rejected")
+
+
+def test_verified_fact_concurrent_identical_writes_are_idempotent_and_mutations_rejected(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    fact = _valid_runtime_fact(fact_id="fact-concurrent")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(store.save_verified_fact, [fact] * 16))
+    assert results == [None] * 16
+    assert len(store.verified_fact_history(fact.fact_id)) == 1
+    changed = VerifiedFact(**{**fact.__dict__, "statement": "Mutated concurrently"})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(lambda _: _save_expect_immutable(store, changed), range(4)))
+    assert outcomes == ["immutable"] * 4
+
+
+def test_knowledge_store_upgrades_legacy_schema_and_fails_closed_on_incompatible_table(tmp_path):
+    import sqlite3
+    database = tmp_path / "legacy.sqlite3"
+    legacy = ConversationKnowledgeStore(database)
+    legacy.save_intent(UserIntent(intent_id="legacy-intent", statement="Preserve me"))
+    with sqlite3.connect(database) as db:
+        db.execute("DROP TABLE verified_fact_history")
+        db.execute("DROP TABLE verified_facts")
+        db.execute("PRAGMA user_version=1")
+    upgraded = ConversationKnowledgeStore(database)
+    assert upgraded.get_intent("legacy-intent")["statement"] == "Preserve me"
+    with sqlite3.connect(database) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    incompatible = tmp_path / "incompatible.sqlite3"
+    with sqlite3.connect(incompatible) as db:
+        db.execute("CREATE TABLE verified_facts (fact_id TEXT PRIMARY KEY, statement TEXT)")
+        db.execute("PRAGMA user_version=1")
+    with pytest.raises(RuntimeError, match="incompatible verified_facts schema"):
+        ConversationKnowledgeStore(incompatible)
