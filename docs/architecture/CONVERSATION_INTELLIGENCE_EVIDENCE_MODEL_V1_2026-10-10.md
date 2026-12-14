@@ -103,3 +103,16 @@ Validation after this addition:
 - `compileall` and `git diff --check`: exit code 0.
 - Existing deprecation warnings only; no failures reported.
 - This API has not been connected to the live Core/cockpit or exposed over the API. No production restart or external provider import occurred.
+
+## Verified reality observations — additive v1
+
+The knowledge store now has a separate `VerifiedFact` record for point-in-time technical observations. It is deliberately distinct from `UserIntent`, `AIProposal` and `UserDecision:
+
+- Allowed evidence sources are Git commit, workflow run, test run, runtime probe and repository file snapshot. Conversation/AI text is not an allowed source type.
+- Repository/CI/test/file-snapshot observations require a full 40- or 64-character source SHA. Runtime observations require an explicit probe reference and evidence reference.
+- Each observation records subject, scope, statement, source reference, source SHA where applicable, observation/verification timestamps, verifier, confidence and evidence links.
+- Facts are immutable by `fact_id`. A later observation uses a new ID and may link the prior observation through `supersedes`; the original record and its creation event remain available.
+- The additive SQLite tables are created with `CREATE TABLE IF NOT EXISTS`; existing intent/proposal/decision/relation rows and the existing history-table constraint are untouched.
+- A successful CI workflow is evidence only for its recorded commit/workflow. It cannot be used to assert that a local runtime is healthy. Runtime observations require a separately identified runtime probe.
+
+This is a persistence primitive only. It does not infer facts, mark old facts current forever, create operator decisions, or expose a new API/UI. Human review and current-state reconciliation remain separate steps.
