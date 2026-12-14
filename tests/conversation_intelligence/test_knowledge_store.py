@@ -546,3 +546,23 @@ def test_verified_fact_scope_must_match_source_type_and_supersession_target(tmp_
             evidence=["mission:read-only-003#probe"],
             supersedes=["fact-repository-1"],
         ))
+
+
+def test_verified_fact_timestamps_are_normalized_to_utc(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    store.save_verified_fact(VerifiedFact(
+        fact_id="fact-offset-time",
+        subject="DGM-MAT main",
+        statement="Commit evidence was inspected.",
+        scope="repository",
+        source_type="git_commit",
+        source_ref="https://github.com/AndreVazao/DGM-MAT/commit/" + "d" * 40,
+        source_sha="d" * 40,
+        observed_at="2026-12-14T11:00:00+01:00",
+        verified_at="2026-12-14T11:01:00+01:00",
+        verified_by="operator",
+        evidence=["commit:" + "d" * 40],
+    ))
+    saved = store.get_verified_fact("fact-offset-time")
+    assert saved["observed_at"] == "2026-12-14T10:00:00Z"
+    assert saved["verified_at"] == "2026-12-14T10:01:00Z"
