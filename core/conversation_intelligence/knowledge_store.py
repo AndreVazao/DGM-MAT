@@ -1,23 +1,42 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import AIProposal, ConversationRelation, UserDecision, UserIntent
+from .models import AIProposal, ConversationRelation, UserDecision, UserIntent, VerifiedFact
 
 
 class ConversationKnowledgeStore:
     """Durable evidence-linked knowledge; reviewed user truth is never silently overwritten."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
+            current_version = int(db.execute("PRAGMA user_version").fetchone()[0])
+            if current_version > self.SCHEMA_VERSION:
+                raise RuntimeError(f"knowledge-store schema {current_version} is newer than supported {self.SCHEMA_VERSION}")
+            existing_tables = {
+                row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "verified_facts" in existing_tables:
+                existing_columns = {row["name"] for row in db.execute("PRAGMA table_info(verified_facts)").fetchall()}
+                required_columns = {"fact_id", "subject", "statement", "scope", "source_type", "source_ref", "source_sha",
+                    "observed_at", "verified_at", "verified_by", "evidence_json", "supersedes_json", "confidence",
+                    "created_at", "schema_version"}
+                if not required_columns.issubset(existing_columns):
+                    raise RuntimeError("incompatible verified_facts schema; refusing silent IF NOT EXISTS reuse")
+            if "verified_fact_history" in existing_tables:
+                history_columns = {row["name"] for row in db.execute("PRAGMA table_info(verified_fact_history)").fetchall()}
+                if not {"event_no", "fact_id", "event_type", "payload_json", "created_at"}.issubset(history_columns):
+                    raise RuntimeError("incompatible verified_fact_history schema; refusing silent reuse")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS user_intents (
                     intent_id TEXT PRIMARY KEY,
@@ -59,6 +78,35 @@ class ConversationKnowledgeStore:
                     updated_at TEXT NOT NULL,
                     schema_version INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS verified_facts (
+                    fact_id TEXT PRIMARY KEY,
+                    subject TEXT NOT NULL,
+                    statement TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK(scope IN ('repository','ci','test','runtime')),
+                    source_type TEXT NOT NULL CHECK(source_type IN ('git_commit','workflow_run','test_run','runtime_probe','file_snapshot')),
+                    source_ref TEXT NOT NULL,
+                    source_sha TEXT,
+                    observed_at TEXT NOT NULL,
+                    verified_at TEXT NOT NULL,
+                    verified_by TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    supersedes_json TEXT NOT NULL,
+                    confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
+                    created_at TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS verified_fact_history (
+                    event_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL CHECK(event_type IN ('recorded')),
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(fact_id) REFERENCES verified_facts(fact_id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_verified_facts_scope
+                    ON verified_facts(scope, observed_at);
+                CREATE INDEX IF NOT EXISTS ix_verified_fact_history_id
+                    ON verified_fact_history(fact_id, event_no);
                 CREATE TABLE IF NOT EXISTS conversation_relations (
                     relation_id TEXT PRIMARY KEY,
                     source_conversation_id TEXT NOT NULL,
@@ -99,6 +147,15 @@ class ConversationKnowledgeStore:
                 CREATE INDEX IF NOT EXISTS ix_relations_source ON conversation_relations(source_conversation_id);
                 CREATE INDEX IF NOT EXISTS ix_review_tasks_status ON review_tasks(status, item_type);
             """)
+            required = {"fact_id", "subject", "statement", "scope", "source_type", "source_ref", "source_sha", "observed_at", "verified_at", "verified_by", "evidence_json", "supersedes_json", "confidence", "created_at", "schema_version"}
+            actual = {row["name"] for row in db.execute("PRAGMA table_info(verified_facts)").fetchall()}
+            if not required.issubset(actual):
+                missing = sorted(required - actual)
+                raise RuntimeError("incompatible verified_facts schema; refusing silent IF NOT EXISTS reuse; missing columns: " + ", ".join(missing))
+            history = {row["name"] for row in db.execute("PRAGMA table_info(verified_fact_history)").fetchall()}
+            if not {"event_no", "fact_id", "event_type", "payload_json", "created_at"}.issubset(history):
+                raise RuntimeError("incompatible verified_fact_history schema; refusing silent reuse")
+            db.execute(f"PRAGMA user_version={self.SCHEMA_VERSION}")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(str(self.database_path), timeout=10)
@@ -539,6 +596,163 @@ class ConversationKnowledgeStore:
             row["reviewed_by_user"] = bool(row["reviewed_by_user"])
         return rows
 
+    @staticmethod
+    def _normalize_iso_timestamp(value: str, field_name: str) -> tuple[datetime, str]:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be an ISO-8601 timestamp") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError(f"{field_name} must include an explicit timezone")
+        utc_value = parsed.astimezone(timezone.utc)
+        return utc_value, utc_value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _validate_verified_source(fact: VerifiedFact) -> str | None:
+        """Validate internal provenance links, not external existence or authenticity."""
+        source_sha = fact.source_sha
+        if source_sha is not None:
+            if not isinstance(source_sha, str) or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", source_sha):
+                raise ValueError("source_sha must be a full 40- or 64-character hexadecimal digest")
+            source_sha = source_sha.lower()
+        evidence = fact.evidence
+        if type(evidence) is not list or not evidence or any(type(item) is not str or not item.strip() for item in evidence):
+            raise ValueError("evidence must be a non-empty list[str] of evidence references")
+        evidence_text = "\n".join(evidence).lower()
+        source_ref = fact.source_ref.strip()
+        if fact.source_type == "git_commit":
+            if source_sha is None:
+                raise ValueError("repository, CI, test and file-snapshot facts require a full commit or content SHA")
+            match = re.search(r"/commit/([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$", source_ref)
+            if not match or source_sha != match.group(1).lower():
+                raise ValueError("git_commit source_ref must identify the same source_sha")
+            if f"commit:{source_sha}" not in evidence_text and source_ref.lower() not in evidence_text:
+                raise ValueError("git_commit evidence must reference source_ref and source_sha")
+        elif fact.source_type in {"workflow_run", "test_run"}:
+            match = re.search(r"/actions/runs/(\d+)$", source_ref)
+            if fact.source_type == "test_run" and not match:
+                match = re.fullmatch(r"test-run:([A-Za-z0-9._-]{3,128})", source_ref)
+            if not match:
+                raise ValueError(f"{fact.source_type} source_ref must identify a canonical run")
+            run_ref = match.group(0) if source_ref.startswith("http") else f"test-run:{match.group(1)}"
+            evidence_run_ref = f"workflow:{match.group(1)}" if fact.source_type == "workflow_run" else f"test-run:{match.group(1)}"
+            if run_ref.lower() not in evidence_text and evidence_run_ref.lower() not in evidence_text:
+                raise ValueError(f"{fact.source_type} evidence must reference its source run")
+            if source_sha is None or f"commit:{source_sha}" not in evidence_text:
+                raise ValueError(f"{fact.source_type} evidence must bind the run to source_sha")
+        elif fact.source_type == "file_snapshot":
+            if source_sha is None or source_ref.lower() not in evidence_text or source_sha not in evidence_text:
+                raise ValueError("file_snapshot evidence must reference source_ref and source_sha")
+        elif fact.source_type == "runtime_probe":
+            if not re.fullmatch(r"mission:[A-Za-z0-9][A-Za-z0-9._-]{5,127}", source_ref):
+                raise ValueError("runtime_probe source_ref must be a canonical mission:<id> reference")
+            if source_ref.lower() not in evidence_text or "#probe:" not in evidence_text:
+                raise ValueError("runtime_probe evidence must reference its mission and probe")
+        else:
+            raise ValueError("unsupported verified-fact source type")
+        return source_sha
+
+    def save_verified_fact(self, fact: VerifiedFact) -> None:
+        """Validate internal evidence links; this is not external attestation.
+
+        Only a trusted operator or trusted evidence adapter may call this method.
+        It does not query GitHub, execute probes, inspect files, or authenticate verified_by.
+        """
+        required = {"fact_id": fact.fact_id, "subject": fact.subject, "statement": fact.statement, "source_ref": fact.source_ref, "verified_by": fact.verified_by}
+        if any(type(value) is not str or not value.strip() for value in required.values()):
+            raise ValueError("fact_id, subject, statement, source_ref and verified_by must be non-empty strings")
+        if type(fact.scope) is not str or fact.scope not in {"repository", "ci", "test", "runtime"}:
+            raise ValueError("unsupported verified-fact scope")
+        expected_scope = {"git_commit": "repository", "file_snapshot": "repository", "workflow_run": "ci", "test_run": "test", "runtime_probe": "runtime"}
+        if type(fact.source_type) is not str or fact.source_type not in expected_scope:
+            raise ValueError("verified facts require technical evidence, not conversation or AI sources")
+        if fact.scope != expected_scope[fact.source_type]:
+            raise ValueError("verified-fact scope must match its technical evidence source")
+        if type(fact.supersedes) is not list or any(type(item) is not str or not item.strip() for item in fact.supersedes):
+            raise ValueError("supersedes must be a list[str] of prior fact IDs")
+        if len(set(fact.supersedes)) != len(fact.supersedes) or fact.fact_id in fact.supersedes:
+            raise ValueError("supersedes must contain unique prior fact IDs and cannot reference itself")
+        if type(fact.confidence) not in {int, float} or not 0 <= fact.confidence <= 1:
+            raise ValueError("confidence must be a numeric value between 0 and 1 (bool is not accepted)")
+        if isinstance(fact.confidence, float) and not math.isfinite(fact.confidence):
+            raise ValueError("confidence must be finite")
+        source_sha = self._validate_verified_source(fact)
+        observed_time, observed_at_utc = self._normalize_iso_timestamp(fact.observed_at, "observed_at")
+        verified_time, verified_at_utc = self._normalize_iso_timestamp(fact.verified_at, "verified_at")
+        if verified_time < observed_time:
+            raise ValueError("verified_at cannot precede observed_at")
+        if observed_time > datetime.now(timezone.utc) or verified_time > datetime.now(timezone.utc):
+            raise ValueError("verified-fact timestamps cannot be in the future")
+        payload = {"fact_id": fact.fact_id, "subject": fact.subject, "statement": fact.statement, "scope": fact.scope,
+                   "source_type": fact.source_type, "source_ref": fact.source_ref, "source_sha": source_sha,
+                   "observed_at": observed_at_utc, "verified_at": verified_at_utc, "verified_by": fact.verified_by,
+                   "evidence": fact.evidence, "supersedes": fact.supersedes, "confidence": fact.confidence}
+        now = self._now()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT * FROM verified_facts WHERE fact_id=?", (fact.fact_id,)).fetchone()
+            if existing is not None:
+                saved = dict(existing)
+                saved["evidence"] = json.loads(saved.pop("evidence_json"))
+                saved["supersedes"] = json.loads(saved.pop("supersedes_json"))
+                saved.pop("created_at", None)
+                saved.pop("schema_version", None)
+                if saved == payload:
+                    return
+                raise ValueError("Verified facts are immutable; record a new fact_id for a new observation")
+            for previous_id in fact.supersedes:
+                previous = db.execute("SELECT subject, scope, observed_at FROM verified_facts WHERE fact_id=?", (previous_id,)).fetchone()
+                if previous is None:
+                    raise ValueError("superseded verified fact does not exist")
+                if previous["subject"] != fact.subject or previous["scope"] != fact.scope:
+                    raise ValueError("a verified fact can only supersede an observation for the same subject and scope")
+                previous_time = datetime.fromisoformat(previous["observed_at"].replace("Z", "+00:00"))
+                if observed_time < previous_time:
+                    raise ValueError("successor observed_at cannot precede its predecessor")
+            db.execute("""
+                INSERT INTO verified_facts (fact_id, subject, statement, scope, source_type, source_ref, source_sha,
+                    observed_at, verified_at, verified_by, evidence_json, supersedes_json, confidence, created_at, schema_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (fact.fact_id, fact.subject, fact.statement, fact.scope, fact.source_type, fact.source_ref, source_sha,
+                  observed_at_utc, verified_at_utc, fact.verified_by, self._json(fact.evidence), self._json(fact.supersedes),
+                  fact.confidence, now, self.SCHEMA_VERSION))
+            db.execute("INSERT INTO verified_fact_history (fact_id, event_type, payload_json, created_at) VALUES (?, 'recorded', ?, ?)",
+                       (fact.fact_id, self._json(payload), now))
+
+    def get_verified_fact(self, fact_id: str) -> dict | None:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM verified_facts WHERE fact_id=?", (fact_id,)).fetchone()
+        return self._row(row)
+
+    def list_verified_facts(self, scope: str | None = None, limit: int = 100) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("verified-fact limit must be an integer between 1 and 500")
+        query = "SELECT * FROM verified_facts"
+        params: tuple = ()
+        if scope is not None:
+            if scope not in {"repository", "ci", "test", "runtime"}:
+                raise ValueError("unsupported verified-fact scope")
+            query += " WHERE scope=?"
+            params = (scope,)
+        query += " ORDER BY observed_at DESC, fact_id LIMIT ?"
+        params = (*params, limit)
+        with self._connect() as db:
+            rows = db.execute(query, params).fetchall()
+        return [self._row(row) or {} for row in rows]
+
+    def verified_fact_history(self, fact_id: str) -> list[dict]:
+        with self._connect() as db:
+            rows = db.execute("""
+                SELECT event_no, fact_id, event_type, payload_json, created_at
+                FROM verified_fact_history WHERE fact_id=? ORDER BY event_no
+            """, (fact_id,)).fetchall()
+        return [
+            {**dict(row), "payload": json.loads(row["payload_json"])}
+            for row in rows
+        ]
+
     def create_review_task(
         self, *, task_id: str, item_type: str, item_id: str, reason: str,
         evidence: list[str] | None = None,
@@ -590,6 +804,7 @@ class ConversationKnowledgeStore:
                 ("user_decisions", "decisions"),
                 ("conversation_relations", "relations"),
                 ("review_tasks", "review_tasks"),
+                ("verified_facts", "verified_facts"),
             ):
                 rows = db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
                 result[prefix] = int(rows["n"])
