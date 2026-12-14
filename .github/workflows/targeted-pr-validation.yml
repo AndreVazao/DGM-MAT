@@ -38,14 +38,14 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: AndreVazao/DGM-MAT-Connectors
-          ref: main
+          ref: d339de22258e16d808b97360b47339c9b208f457
           path: DGM-MAT-Connectors
           persist-credentials: false
       - name: Checkout DGM-Contracts
         uses: actions/checkout@v6
         with:
           repository: AndreVazao/DGM-Contracts
-          ref: main
+          ref: 4d65419e17195d046607cbf68539e7cd556e1da2
           path: DGM-Contracts
           persist-credentials: false
       - name: Checkout DGM-MAT Agents
@@ -163,3 +163,26 @@ jobs:
       - name: Validate installer syntax and fail-closed digest behavior
         shell: pwsh
         run: ./tests/windows/test_installer_digest_gate.ps1
+
+
+  clean-lightweight-runtime:
+    name: Clean lightweight runtime install and loopback health
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout reviewed revision
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install only the lightweight runtime profile
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/runtime.txt pytest
+      - name: Verify installed satellites, API/runtime imports and real loopback /health
+        env:
+          DGM_TEST_MODE: "1"
+        run: python -m pytest -q tests/installation/test_clean_lightweight_runtime_install.py
