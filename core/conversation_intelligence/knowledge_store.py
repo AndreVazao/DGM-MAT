@@ -637,7 +637,8 @@ class ConversationKnowledgeStore:
             if not match:
                 raise ValueError(f"{fact.source_type} source_ref must identify a canonical run")
             run_ref = match.group(0) if source_ref.startswith("http") else f"test-run:{match.group(1)}"
-            if run_ref.lower() not in evidence_text and f"{fact.source_type}:{match.group(1)}" not in evidence_text:
+            evidence_run_ref = f"workflow:{match.group(1)}" if fact.source_type == "workflow_run" else f"test-run:{match.group(1)}"
+            if run_ref.lower() not in evidence_text and evidence_run_ref.lower() not in evidence_text:
                 raise ValueError(f"{fact.source_type} evidence must reference its source run")
             if source_sha is None or f"commit:{source_sha}" not in evidence_text:
                 raise ValueError(f"{fact.source_type} evidence must bind the run to source_sha")
