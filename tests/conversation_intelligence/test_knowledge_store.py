@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
-from core.conversation_intelligence.models import AIProposal, ConversationRelation, UserDecision, UserIntent
+from core.conversation_intelligence.models import AIProposal, ConversationRelation, UserDecision, UserIntent, VerifiedFact
 
 
 def test_intents_proposals_decisions_and_relations_survive_reopen(tmp_path):
@@ -379,3 +379,124 @@ def test_confirmed_decision_supersession_requires_confirmed_successor_and_eviden
             "decision-old", superseded_by_decision_id="decision-pending", evidence=[]
         )
     assert store.get_decision("decision-old")["status"] == "confirmed"
+
+
+def test_verified_fact_is_persisted_with_technical_provenance_and_is_not_a_decision(tmp_path):
+    database = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(database)
+    fact = VerifiedFact(
+        fact_id="fact-ci-1",
+        subject="DGM-MAT installer build",
+        statement="Windows executable build passed for the recorded commit.",
+        scope="ci",
+        source_type="workflow_run",
+        source_ref="https://github.com/AndreVazao/DGM-MAT/actions/runs/48002322690",
+        source_sha="a" * 40,
+        observed_at="2026-12-08T06:30:20Z",
+        verified_at="2026-12-14T11:00:00Z",
+        verified_by="automation:github-actions",
+        evidence=["workflow:48002322690", "commit:" + "a" * 40],
+        confidence=1.0,
+    )
+    store.save_verified_fact(fact)
+    store.save_verified_fact(fact)  # exact repeat is idempotent
+
+    reopened = ConversationKnowledgeStore(database)
+    saved = reopened.get_verified_fact("fact-ci-1")
+    assert saved["scope"] == "ci"
+    assert saved["source_type"] == "workflow_run"
+    assert saved["source_sha"] == "a" * 40
+    assert saved["evidence"] == ["workflow:48002322690", "commit:" + "a" * 40]
+    assert reopened.list_verified_facts(scope="ci") == [saved]
+    assert reopened.verified_fact_history("fact-ci-1")[0]["event_type"] == "recorded"
+    assert reopened.summary()["verified_facts"] == 1
+    assert reopened.summary()["decisions"] == 0
+
+
+def test_verified_fact_rejects_conversation_sources_and_missing_technical_digest(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    base = dict(
+        fact_id="fact-invalid",
+        subject="DGM-MAT",
+        statement="A fact without independent technical evidence",
+        scope="repository",
+        source_type="conversation",
+        source_ref="conversation:chatgpt/123",
+        observed_at="2026-12-14T10:00:00Z",
+        verified_at="2026-12-14T10:01:00Z",
+        verified_by="operator",
+        evidence=["conversation:chatgpt/123#message:1"],
+    )
+    with pytest.raises(ValueError, match="technical evidence"):
+        store.save_verified_fact(VerifiedFact(**base))
+
+    base["source_type"] = "git_commit"
+    with pytest.raises(ValueError, match="full commit or content SHA"):
+        store.save_verified_fact(VerifiedFact(**base))
+
+
+def test_verified_fact_is_immutable_and_new_observation_must_link_prior_fact(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    original = VerifiedFact(
+        fact_id="fact-runtime-1",
+        subject="DGM-MAT local API",
+        statement="The local health endpoint returned healthy.",
+        scope="runtime",
+        source_type="runtime_probe",
+        source_ref="mission:read-only-001",
+        observed_at="2026-12-14T10:00:00Z",
+        verified_at="2026-12-14T10:00:02Z",
+        verified_by="operator",
+        evidence=["mission:read-only-001#probe:/health"],
+    )
+    store.save_verified_fact(original)
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-runtime-1",
+            subject="DGM-MAT local API",
+            statement="The local health endpoint failed.",
+            scope="runtime",
+            source_type="runtime_probe",
+            source_ref="mission:read-only-002",
+            observed_at="2026-12-14T10:02:00Z",
+            verified_at="2026-12-14T10:02:02Z",
+            verified_by="operator",
+            evidence=["mission:read-only-002#probe:/health"],
+        ))
+    successor = VerifiedFact(
+        fact_id="fact-runtime-2",
+        subject="DGM-MAT local API",
+        statement="A later read-only probe returned unavailable.",
+        scope="runtime",
+        source_type="runtime_probe",
+        source_ref="mission:read-only-002",
+        observed_at="2026-12-14T10:02:00Z",
+        verified_at="2026-12-14T10:02:02Z",
+        verified_by="operator",
+        evidence=["mission:read-only-002#probe:/health"],
+        supersedes=["fact-runtime-1"],
+    )
+    store.save_verified_fact(successor)
+    assert store.get_verified_fact("fact-runtime-1")["statement"] == original.statement
+    assert store.get_verified_fact("fact-runtime-2")["supersedes"] == ["fact-runtime-1"]
+    assert len(store.list_verified_facts(scope="runtime")) == 2
+
+
+def test_verified_fact_requires_valid_timestamps_evidence_and_bounded_queries(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    invalid = VerifiedFact(
+        fact_id="fact-invalid-time",
+        subject="Runtime",
+        statement="Observed state",
+        scope="runtime",
+        source_type="runtime_probe",
+        source_ref="mission:1",
+        observed_at="not-a-date",
+        verified_at="2026-12-14T10:00:00Z",
+        verified_by="operator",
+        evidence=["mission:1#probe"],
+    )
+    with pytest.raises(ValueError, match="ISO-8601"):
+        store.save_verified_fact(invalid)
+    with pytest.raises(ValueError, match="between 1 and 500"):
+        store.list_verified_facts(limit=0)
