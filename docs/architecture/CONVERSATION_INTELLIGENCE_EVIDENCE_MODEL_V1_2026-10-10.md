@@ -106,7 +106,7 @@ Validation after this addition:
 
 ## Verified reality observations — additive v1
 
-The knowledge store now has a separate `VerifiedFact` record for point-in-time technical observations. It is deliberately distinct from `UserIntent`, `AIProposal` and `UserDecision:
+The knowledge store now has a separate `VerifiedFact` record for point-in-time technical observations. It is deliberately distinct from `UserIntent`, `AIProposal` and `UserDecision`:
 
 - Allowed evidence sources are Git commit, workflow run, test run, runtime probe and repository file snapshot. Conversation/AI text is not an allowed source type.
 - Repository/CI/test/file-snapshot observations require a full 40- or 64-character source SHA. Runtime observations require an explicit probe reference and evidence reference.
