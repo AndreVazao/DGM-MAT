@@ -60,6 +60,29 @@ class UserDecision:
     confirmed_by_user: bool = False
 
 
+@dataclass(frozen=True)
+class VerifiedFact:
+    """Point-in-time technical observation backed by independently addressable evidence.
+
+    Conversation text and AI proposals are deliberately not accepted as source types.
+    A later observation gets a new fact_id and may explicitly supersede an earlier one.
+    """
+
+    fact_id: str
+    subject: str
+    statement: str
+    scope: Literal["repository", "ci", "test", "runtime"]
+    source_type: Literal["git_commit", "workflow_run", "test_run", "runtime_probe", "file_snapshot"]
+    source_ref: str
+    observed_at: str
+    verified_at: str
+    verified_by: str
+    evidence: list[str] = field(default_factory=list)
+    source_sha: str | None = None
+    supersedes: list[str] = field(default_factory=list)
+    confidence: float = 1.0
+
+
 @dataclass
 class ConversationRelation:
     relation_id: str
