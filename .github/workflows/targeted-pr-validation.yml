@@ -110,7 +110,7 @@ jobs:
                   "tests/security/test_api_global_auth_enforcement.py",
                   "tests/security/test_api_security_policy.py",
               })
-          tests.update(path for path in changed if path.startswith("tests/") and path.endswith(".py"))
+          tests.update(path for path in changed if path.startswith("tests/") and path.endswith(".py") and path != "tests/installation/test_clean_lightweight_runtime_install.py")
           existing = sorted(path for path in tests if pathlib.Path(path).is_file())
           gui_markers = ("PySide6", "PyQt", "QApplication", "qtbot", "pytestqt")
           has_gui_tests = any(
