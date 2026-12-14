@@ -1,6 +1,7 @@
 """Public Core -> DGM-MAT-Agents composition boundary."""
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -26,12 +27,36 @@ def _ensure_agents_importable() -> None:
             ) from exc
         return
 
-    src = _agents_src()
-    if not src.exists():
-        raise RuntimeError(f"DGM-MAT-Agents source not found: {src}")
-    value = str(src)
-    if value not in sys.path:
-        sys.path.insert(0, value)
+    # A clean lightweight install provides the package in the environment;
+    # only fall back to a configured or sibling developer checkout when the
+    # installed package is absent, mirroring core.agents._compat and
+    # core.connectors.boundary.
+    try:
+        importlib.import_module("dgm_mat_agents")
+        return
+    except ModuleNotFoundError:
+        pass
+
+    configured = os.environ.get("DGM_AGENTS_PATH")
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured).expanduser().resolve())
+    candidates.append(Path(__file__).resolve().parents[3] / "DGM-MAT-Agents" / "src")
+
+    for candidate in candidates:
+        if candidate.exists():
+            value = str(candidate)
+            if value not in sys.path:
+                sys.path.insert(0, value)
+            try:
+                importlib.import_module("dgm_mat_agents")
+                return
+            except ModuleNotFoundError:
+                continue
+
+    raise ModuleNotFoundError(
+        "dgm_mat_agents is unavailable; configure DGM_AGENTS_PATH or install DGM-MAT-Agents."
+    )
 
 
 def create_runtime_agents():

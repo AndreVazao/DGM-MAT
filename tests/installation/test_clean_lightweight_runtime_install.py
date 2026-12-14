@@ -37,6 +37,17 @@ def test_clean_lightweight_install_imports_runtime_and_serves_loopback_health(tm
     importlib.import_module("core.runtime.runtime")
     importlib.import_module("core.api.api_server")
 
+    # The runtime-agents composition boundary must use the installed
+    # dgm_mat_agents package, not demand a sibling developer checkout.
+    from core.agents.boundary import create_runtime_agents
+
+    agents = create_runtime_agents()
+    assert set(agents) == {"repo", "provider", "autonomy"}
+    assert all(
+        agent.__class__.__module__.startswith("dgm_mat_agents")
+        for agent in agents.values()
+    )
+
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
