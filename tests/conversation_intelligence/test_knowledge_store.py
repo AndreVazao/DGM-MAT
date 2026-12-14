@@ -500,3 +500,49 @@ def test_verified_fact_requires_valid_timestamps_evidence_and_bounded_queries(tm
         store.save_verified_fact(invalid)
     with pytest.raises(ValueError, match="between 1 and 500"):
         store.list_verified_facts(limit=0)
+
+
+def test_verified_fact_scope_must_match_source_type_and_supersession_target(tmp_path):
+    store = ConversationKnowledgeStore(tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="scope must match"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-wrong-scope",
+            subject="DGM-MAT CI",
+            statement="Workflow completed",
+            scope="runtime",
+            source_type="workflow_run",
+            source_ref="https://github.com/AndreVazao/DGM-MAT/actions/runs/123",
+            source_sha="b" * 40,
+            observed_at="2026-12-14T10:00:00Z",
+            verified_at="2026-12-14T10:01:00Z",
+            verified_by="automation:github-actions",
+            evidence=["workflow:123"],
+        ))
+
+    store.save_verified_fact(VerifiedFact(
+        fact_id="fact-repository-1",
+        subject="DGM-MAT main",
+        statement="Main points to the recorded commit.",
+        scope="repository",
+        source_type="git_commit",
+        source_ref="https://github.com/AndreVazao/DGM-MAT/commit/" + "c" * 40,
+        source_sha="c" * 40,
+        observed_at="2026-12-14T10:00:00Z",
+        verified_at="2026-12-14T10:01:00Z",
+        verified_by="operator",
+        evidence=["commit:" + "c" * 40],
+    ))
+    with pytest.raises(ValueError, match="same subject and scope"):
+        store.save_verified_fact(VerifiedFact(
+            fact_id="fact-wrong-successor",
+            subject="DGM-MAT runtime",
+            statement="Runtime was observed.",
+            scope="runtime",
+            source_type="runtime_probe",
+            source_ref="mission:read-only-003",
+            observed_at="2026-12-14T10:02:00Z",
+            verified_at="2026-12-14T10:02:02Z",
+            verified_by="operator",
+            evidence=["mission:read-only-003#probe"],
+            supersedes=["fact-repository-1"],
+        ))
