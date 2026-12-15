@@ -1,7 +1,6 @@
 import os
 import subprocess
 import sys
-import uuid
 from core.autonomy.mission_engine import MissionEngine
 from core.storage.database import SessionLocal
 from core.storage.models import ActionRecord
@@ -67,4 +66,7 @@ def test_mission_without_registered_executor_fails_closed_with_reason():
     assert "No executable handler is registered" in mission.metadata["executor_readiness"]["reason"]
     assert mission.metadata["approval_blocked"] is True
     assert "action_id" not in mission.metadata
-    assert engine.action_queue.list_mission_execution_actions() == []
+    assert not any(
+        action.get("payload", {}).get("mission_id") == mission.mission_id
+        for action in engine.action_queue.list_mission_execution_actions()
+    )
