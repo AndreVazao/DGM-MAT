@@ -8,9 +8,13 @@ from core.storage.models import ActionRecord
 
 
 def test_mission_created_in_one_process_is_executed_in_another():
-    marker = f"cross_process_{uuid.uuid4().hex[:10]}"
     engine = MissionEngine()
-    mission = engine.create_mission(marker, "Cross-process contract lifecycle")
+    mission = engine.create_mission(
+        "show system summary",
+        "Cross-process contract lifecycle through the registered read-only executor",
+    )
+    assert mission.metadata["executor_readiness"]["status"] == "READY"
+    assert mission.metadata["executor_readiness"]["handler"] == "system_summary"
     action_id = mission.metadata["action_id"]
     child_code = r'''
 import os, sys, time
@@ -48,3 +52,19 @@ finally:
     with SessionLocal() as session:
         action = session.get(ActionRecord, action_id)
         assert action.status == "COMPLETED"
+
+
+def test_mission_without_registered_executor_fails_closed_with_reason():
+    engine = MissionEngine()
+    mission = engine.create_mission(
+        "recover conversations from the AI assistants",
+        "Cross-process contract: no conversation-recovery executor is registered",
+    )
+
+    assert mission.status.value == "WAITING_FOR_CAPABILITY"
+    assert mission.metadata["executor_readiness"]["status"] == "WAITING_FOR_CAPABILITY"
+    assert mission.metadata["executor_readiness"]["reason_code"] == "NO_REGISTERED_EXECUTOR"
+    assert "No executable handler is registered" in mission.metadata["executor_readiness"]["reason"]
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert engine.action_queue.list_mission_execution_actions() == []
