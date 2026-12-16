@@ -39,6 +39,7 @@ obsidian_connector = connectors["obsidian"]
 class MissionCreate(BaseModel):
     goal: str = Field(min_length=1, max_length=2000)
     description: Optional[str] = ""
+    project_id: Optional[str] = Field(default=None, min_length=2, max_length=128)
     repository_offset: int = Field(default=0, ge=0, le=100000)
     repository_page_size: int = Field(default=20, ge=1, le=50)
 
@@ -525,6 +526,7 @@ def create_mission(mission_data: MissionCreate):
             "offset": mission_data.repository_offset,
             "page_size": mission_data.repository_page_size,
         },
+        project_id=mission_data.project_id,
     )
     if mission.status.value == "FAILED":
         return {
@@ -610,23 +612,22 @@ def search_project_memory(
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=20, ge=1, le=50),
 ):
-    """Bounded read-only lexical search; only explicitly project-bound records are visible."""
-    from core.conversation_intelligence.verified_fact_consumer import verified_fact_database_path
-    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+    """Read-only search of canonical typed knowledge stores; never initializes indexes."""
+    from core.conversation_intelligence.project_memory_search import (
+        ProjectScopedMemorySearch, project_memory_store_paths,
+    )
 
-    databases = [
-        ("conversation_knowledge", verified_fact_database_path()),
-        ("dgm_hub_knowledge", storage_manager.get_path("tasks") / "hub_meeting_observer.sqlite3"),
-    ]
     try:
         combined = []
         statuses = []
         checked = 0
-        for store_name, database in databases:
-            if not database.is_file():
+        stores_included = []
+        for store_name, database in project_memory_store_paths():
+            if not ProjectScopedMemorySearch.store_has_knowledge(database):
                 continue
             checked += 1
-            result = ProjectScopedMemorySearch(database).search(
+            stores_included.append(store_name)
+            result = ProjectScopedMemorySearch(database, read_only=True).search(
                 project_id=project_id, query=q, limit=limit
             )
             statuses.append(result["status"])
@@ -637,12 +638,21 @@ def search_project_memory(
             -len(item["matched_terms"]), item["record_type"], item["record_id"], item["store"]
         ))
         items = combined[:limit]
-        status = ("ok" if items else ("empty_query" if "empty_query" in statuses else "no_results"))
-        if checked == 0:
+        if items:
+            status = "ok"
+        elif checked == 0:
             status = "empty_store"
+        elif "empty_query" in statuses:
+            status = "empty_query"
+        elif "index_unavailable" in statuses:
+            status = "index_unavailable"
+        else:
+            status = "no_results"
         return {"items": items, "count": len(items), "project_id": project_id, "query": q,
-                "limit": limit, "status": status,
-                "source": "local_project_knowledge", "stores_checked": checked}
+                "limit": limit, "status": status, "source": "local_project_knowledge",
+                "stores_checked": checked, "stores_included": stores_included,
+                "stores_excluded": ["raw Vault/Chrome archive files", "RecoveryLedger conversation bodies",
+                                    "legacy MemoryEngine domain JSON"]}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

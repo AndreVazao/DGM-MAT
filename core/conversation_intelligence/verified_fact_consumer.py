@@ -188,7 +188,8 @@ def record_completed_readonly_mission(
     project_id = metadata.get("project_id")
     if project_id is not None:
         try:
-            store.bind_project_record("verified_fact", fact_id, project_id)
+            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+            ProjectScopedMemorySearch(store.database_path).bind_record("verified_fact", fact_id, project_id)
         except ValueError:
             # Invalid explicit attribution never changes the durable fact; it remains unbound.
             return False

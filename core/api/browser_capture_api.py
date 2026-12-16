@@ -201,6 +201,8 @@ class BrowserCaptureRequest(BaseModel):
     sequence_order_conflict: bool = False
     adapter_version: str = Field(default="0.1.0", max_length=40)
     captured_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # Explicit project selected by the operator; omitted records remain unbound.
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -328,6 +330,12 @@ def mark_browser_conversation_blocked(payload: BrowserCaptureBlockRequest):
 
 @router.post("/capture")
 def archive_browser_conversation(payload: BrowserCaptureRequest):
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         source_url = _validate_provider_url(payload.provider, payload.url, payload.source_id)
     except ValueError as exc:
@@ -522,6 +530,11 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     confidence=0.35,
                     reviewed_by_user=False,
                 ))
+                if payload.project_id:
+                    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+                    ProjectScopedMemorySearch(knowledge.database_path).bind_record(
+                        "intent", intent_id, payload.project_id
+                    )
                 intent_ids.append(intent_id)
                 intent_evidence.append(evidence_ref)
                 if CONFIRMATION_MARKERS.search(content):
@@ -542,6 +555,11 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     accepted=None,
                     decision_id=None,
                 ))
+                if payload.project_id:
+                    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+                    ProjectScopedMemorySearch(knowledge.database_path).bind_record(
+                        "proposal", proposal_id, payload.project_id
+                    )
                 proposal_ids.append(proposal_id)
                 proposal_evidence.append(evidence_ref)
 

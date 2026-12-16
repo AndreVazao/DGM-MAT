@@ -338,12 +338,14 @@ from core.organization.dgm_hub_meeting_observer import (
 class HubMeetingProposalRequest(BaseModel):
     source_event_id: str = Field(min_length=1, max_length=128)
     statement: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
 
     model_config = ConfigDict(extra="forbid")
 
 
 class HubMeetingDecisionRequest(BaseModel):
     statement: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
     outcome: Literal["approved", "rejected"]
     rationale: str = Field(min_length=1, max_length=4000)
     accepted_proposal_ids: list[str] = Field(default_factory=list, max_length=50)
@@ -445,7 +447,13 @@ def record_hub_meeting_proposal(
         source_message_id=payload.source_event_id,
     )
     try:
-        _hub_knowledge_store().save_proposal(proposal)
+        knowledge = _hub_knowledge_store()
+        knowledge.save_proposal(proposal)
+        if payload.project_id:
+            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+            ProjectScopedMemorySearch(knowledge.database_path).bind_record(
+                "proposal", proposal.proposal_id, payload.project_id
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
@@ -533,6 +541,13 @@ def record_hub_meeting_decision(
             accepted_proposal_ids=accepted,
             rejected_proposal_ids=rejected,
         )
+        if payload.project_id:
+            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+            ProjectScopedMemorySearch(knowledge.database_path).bind_records(
+                [("decision", decision.decision_id)]
+                + [("proposal", item) for item in accepted + rejected],
+                payload.project_id,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
