@@ -614,12 +614,31 @@ def search_project_memory(
     from core.conversation_intelligence.verified_fact_consumer import verified_fact_database_path
     from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
 
-    database = verified_fact_database_path()
-    if not database.is_file():
-        return {"items": [], "count": 0, "project_id": project_id, "query": q,
-                "limit": limit, "status": "empty_store", "source": "local_project_knowledge"}
+    databases = [
+        ("conversation_knowledge", verified_fact_database_path()),
+        ("dgm_hub_knowledge", storage_manager.get_path("tasks") / "hub_meeting_observer.sqlite3"),
+    ]
     try:
-        return ProjectScopedMemorySearch(database).search(project_id=project_id, query=q, limit=limit)
+        combined = []
+        statuses = []
+        for store_name, database in databases:
+            if not database.is_file():
+                continue
+            result = ProjectScopedMemorySearch(database).search(
+                project_id=project_id, query=q, limit=limit
+            )
+            statuses.append(result["status"])
+            for item in result["items"]:
+                item["store"] = store_name
+                combined.append(item)
+        combined.sort(key=lambda item: (
+            -len(item["matched_terms"]), item["record_type"], item["record_id"], item["store"]
+        ))
+        items = combined[:limit]
+        status = "ok" if items else ("empty_query" if "empty_query" in statuses else "no_results")
+        return {"items": items, "count": len(items), "project_id": project_id, "query": q,
+                "limit": limit, "status": status if databases else "empty_store",
+                "source": "local_project_knowledge", "stores_checked": len(databases)}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
