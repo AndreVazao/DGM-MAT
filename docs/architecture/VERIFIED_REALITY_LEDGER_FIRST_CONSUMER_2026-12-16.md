@@ -7,16 +7,16 @@ Status: implemented on a draft branch; independent end-to-end verification and m
 
 The first consumer records a point-in-time runtime fact only after a governed read-only mission has completed and its atomic mission checkpoint has been persisted. It includes the three typed organization read-only task handlers when their durable worker receipt is present and matches the result envelope. Fixed host diagnostics are accepted only when their result explicitly declares `read_only=true`.
 
-The consumer does not record arbitrary successful missions, browser/provider activity, conversation searches as content, AI responses, proposals, or free-form assistant text. It records only the operational statement that a specifically allowlisted read-only handler completed with a durable checkpoint.
+The consumer does not record arbitrary successful missions, browser/provider activity, conversation searches, AI responses, proposals, or free-form assistant text. It records only the operational statement that a specifically allowlisted read-only handler completed with a durable checkpoint.
 
 ## Trust boundary
 
 - `MissionEngine._finish_mission_success` is the only runtime write path in this slice.
 - The adapter reopens the durable checkpoint from disk, requires the canonical mission ID, `COMPLETED` state, a positive queue action ID, an allowlisted handler and its read-only receipt contract.
-- The evidence link is SHA-256 over the exact persisted checkpoint bytes and is embedded in the canonical `mission:<id>#probe:` evidence reference accepted by the ledger.
+- The adapter hashes a canonical, bounded receipt projection read from the persisted checkpoint: mission ID, terminal state, checkpoint update time, queue action, allowlisted handler and only the relevant typed receipt fields. It deliberately excludes the free-form mission goal, result output, conversation text and model-generated content. The digest is embedded in the canonical `mission:<id>#probe:` evidence reference accepted by the ledger.
 - Typed organization tasks additionally require `durable_receipt=true`, a non-empty worker message ID, task ID, repository ID, `read_only=true` and `code_mutation=false`.
 - Invalid, missing, incomplete, unlinked or non-allowlisted evidence fails closed and creates no fact.
-- Repeated completion of the same checkpoint is idempotent because the fact ID is derived from the mission ID and checkpoint digest.
+- Repeated completion is idempotent because the fact ID is stable per mission. A changed receipt under the same mission ID conflicts with the immutable fact instead of creating a second fact.
 - The read API exposes only stored facts and uses the existing `LOCAL_CLIENT` session scope. It does not expose a write route or change localhost/authentication behavior.
 - `verified_by=dgm-mat.runtime.mission-engine` is attribution metadata only. It is not authenticated identity or proof of a human reviewer.
 - The ledger validates provenance shape and consistency; this adapter establishes the local checkpoint-to-fact link. Neither layer is a remote cryptographic attestation service.
