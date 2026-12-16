@@ -43,6 +43,9 @@ finally:
 '''
     env = os.environ.copy()
     env["DGM_ROOT"] = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    # The command executor defaults to Windows-only roots; this cross-process
+    # integration test runs on Linux and must explicitly authorize its temp checkout.
+    env["DGM_COMMAND_ALLOWED_ROOTS"] = env["DGM_ROOT"]
     env["DGM_CONTRACTS"] = os.path.join(os.path.dirname(env["DGM_ROOT"]), "DGM-Contracts", "src")
     env["MISSION_ID"] = mission.mission_id
     env["ACTION_ID"] = str(action_id)
