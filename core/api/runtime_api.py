@@ -621,9 +621,11 @@ def search_project_memory(
     try:
         combined = []
         statuses = []
+        checked = 0
         for store_name, database in databases:
             if not database.is_file():
                 continue
+            checked += 1
             result = ProjectScopedMemorySearch(database).search(
                 project_id=project_id, query=q, limit=limit
             )
@@ -635,10 +637,12 @@ def search_project_memory(
             -len(item["matched_terms"]), item["record_type"], item["record_id"], item["store"]
         ))
         items = combined[:limit]
-        status = "ok" if items else ("empty_query" if "empty_query" in statuses else "no_results")
+        status = ("ok" if items else ("empty_query" if "empty_query" in statuses else "no_results"))
+        if checked == 0:
+            status = "empty_store"
         return {"items": items, "count": len(items), "project_id": project_id, "query": q,
-                "limit": limit, "status": status if databases else "empty_store",
-                "source": "local_project_knowledge", "stores_checked": len(databases)}
+                "limit": limit, "status": status,
+                "source": "local_project_knowledge", "stores_checked": checked}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
