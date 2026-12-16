@@ -1,16 +1,22 @@
 import os
 import subprocess
 import sys
-import uuid
 from core.autonomy.mission_engine import MissionEngine
 from core.storage.database import SessionLocal
 from core.storage.models import ActionRecord
 
 
 def test_mission_created_in_one_process_is_executed_in_another():
-    marker = f"cross_process_{uuid.uuid4().hex[:10]}"
     engine = MissionEngine()
-    mission = engine.create_mission(marker, "Cross-process contract lifecycle")
+    # Use a platform-independent registered read-only executor: the
+    # system_summary diagnostic requires PowerShell, which is unavailable
+    # on Linux CI, so it cannot prove durable cross-process execution there.
+    mission = engine.create_mission(
+        "show architecture summary",
+        "Cross-process contract lifecycle through the registered read-only executor",
+    )
+    assert mission.metadata["executor_readiness"]["status"] == "READY"
+    assert mission.metadata["executor_readiness"]["handler"] == "architecture_summary"
     action_id = mission.metadata["action_id"]
     child_code = r'''
 import os, sys, time
@@ -40,6 +46,9 @@ finally:
 '''
     env = os.environ.copy()
     env["DGM_ROOT"] = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    # The command executor defaults to Windows-only roots; this cross-process
+    # integration test runs on Linux and must explicitly authorize its temp checkout.
+    env["DGM_COMMAND_ALLOWED_ROOTS"] = env["DGM_ROOT"]
     env["DGM_CONTRACTS"] = os.path.join(os.path.dirname(env["DGM_ROOT"]), "DGM-Contracts", "src")
     env["MISSION_ID"] = mission.mission_id
     env["ACTION_ID"] = str(action_id)
@@ -48,3 +57,22 @@ finally:
     with SessionLocal() as session:
         action = session.get(ActionRecord, action_id)
         assert action.status == "COMPLETED"
+
+
+def test_mission_without_registered_executor_fails_closed_with_reason():
+    engine = MissionEngine()
+    mission = engine.create_mission(
+        "recover conversations from the AI assistants",
+        "Cross-process contract: no conversation-recovery executor is registered",
+    )
+
+    assert mission.status.value == "WAITING_FOR_CAPABILITY"
+    assert mission.metadata["executor_readiness"]["status"] == "WAITING_FOR_CAPABILITY"
+    assert mission.metadata["executor_readiness"]["reason_code"] == "NO_REGISTERED_EXECUTOR"
+    assert "No executable handler is registered" in mission.metadata["executor_readiness"]["reason"]
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert not any(
+        action.get("payload", {}).get("mission_id") == mission.mission_id
+        for action in engine.action_queue.list_mission_execution_actions()
+    )
