@@ -185,4 +185,11 @@ def record_completed_readonly_mission(
         confidence=1.0,
     )
     store.save_verified_fact(fact)
+    project_id = metadata.get("project_id")
+    if project_id is not None:
+        try:
+            store.bind_project_record("verified_fact", fact_id, project_id)
+        except ValueError:
+            # Invalid explicit attribution never changes the durable fact; it remains unbound.
+            return False
     return existing is None

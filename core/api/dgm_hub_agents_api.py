@@ -336,7 +336,6 @@ from core.organization.dgm_hub_meeting_observer import (
 
 
 class HubMeetingProposalRequest(BaseModel):
-    project_id: str | None = Field(default=None, min_length=2, max_length=128)
     source_event_id: str = Field(min_length=1, max_length=128)
     statement: str = Field(min_length=1, max_length=4000)
 
@@ -344,7 +343,6 @@ class HubMeetingProposalRequest(BaseModel):
 
 
 class HubMeetingDecisionRequest(BaseModel):
-    project_id: str | None = Field(default=None, min_length=2, max_length=128)
     statement: str = Field(min_length=1, max_length=4000)
     outcome: Literal["approved", "rejected"]
     rationale: str = Field(min_length=1, max_length=4000)
@@ -447,10 +445,7 @@ def record_hub_meeting_proposal(
         source_message_id=payload.source_event_id,
     )
     try:
-        knowledge = _hub_knowledge_store()
-        knowledge.save_proposal(proposal)
-        if payload.project_id:
-            knowledge.bind_project_record("proposal", proposal.proposal_id, payload.project_id)
+        _hub_knowledge_store().save_proposal(proposal)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
@@ -538,10 +533,6 @@ def record_hub_meeting_decision(
             accepted_proposal_ids=accepted,
             rejected_proposal_ids=rejected,
         )
-        if payload.project_id:
-            knowledge.bind_project_record("decision", decision.decision_id, payload.project_id)
-            for proposal_id in accepted + rejected:
-                knowledge.bind_project_record("proposal", proposal_id, payload.project_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
