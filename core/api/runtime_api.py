@@ -631,10 +631,11 @@ def search_project_memory(
 ):
     """Read-only search of canonical typed knowledge stores; never initializes indexes."""
     from core.conversation_intelligence.project_memory_search import (
-        ProjectScopedMemorySearch, project_memory_store_paths,
+        ProjectScopedMemorySearch, canonical_project_id, project_memory_store_paths,
     )
 
     try:
+        project_id = canonical_project_id(project_id)
         combined = []
         statuses = []
         checked = 0
@@ -645,6 +646,8 @@ def search_project_memory(
                 stores_unavailable.append(store_name)
                 continue
             if not ProjectScopedMemorySearch.store_has_knowledge(database):
+                if ProjectScopedMemorySearch.store_is_unreadable(database):
+                    stores_unavailable.append(store_name)
                 continue
             checked += 1
             stores_included.append(store_name)
@@ -684,7 +687,7 @@ def search_project_memory(
 def bind_project_memory_record(payload: ProjectMemoryBindRequest):
     """Operator-only explicit association; no project is inferred from source metadata."""
     from core.conversation_intelligence.project_memory_search import (
-        ProjectScopedMemorySearch, project_memory_store_paths,
+        ProjectScopedMemorySearch, canonical_project_id, project_memory_store_paths,
     )
 
     stores = dict(project_memory_store_paths())
@@ -702,7 +705,7 @@ def bind_project_memory_record(payload: ProjectMemoryBindRequest):
         "store": payload.store,
         "record_type": payload.record_type,
         "record_id": payload.record_id,
-        "project_id": payload.project_id,
+        "project_id": canonical_project_id(payload.project_id),
     }
 
 

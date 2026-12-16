@@ -236,3 +236,65 @@ def test_read_only_wal_store_without_existing_shm_is_skipped_without_mutation(tm
     with pytest.raises(sqlite3.OperationalError, match="shared-memory"):
         ProjectScopedMemorySearch(db, read_only=True)._connect()
     assert not shm.exists()
+
+
+def test_matched_terms_are_exact_tokens_not_substrings(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="i1", statement="alpha beta"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "i1", "Proj/One")
+    result = index.search(project_id="Proj/One", query="alpha alp et a")
+    assert result["count"] == 1
+    assert result["items"][0]["matched_terms"] == ["alpha"]
+
+
+def test_stale_candidates_do_not_hide_valid_record_beyond_first_page(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    for n in range(20):
+        store.save_intent(UserIntent(intent_id=f"a{n:02d}", statement="commonterm stale"))
+    store.save_intent(UserIntent(intent_id="zz-valid", statement="commonterm valid"))
+    index = ProjectScopedMemorySearch(db)
+    for n in range(20):
+        index.bind_record("intent", f"a{n:02d}", "Proj/One")
+    index.bind_record("intent", "zz-valid", "Proj/One")
+    for n in range(20):
+        store.save_intent(UserIntent(intent_id=f"a{n:02d}", statement="rewritten entirely"))
+    result = index.search(project_id="Proj/One", query="commonterm", limit=1)
+    assert [item["record_id"] for item in result["items"]] == ["zz-valid"]
+
+
+def test_unreadable_store_is_reported_unavailable_not_silently_skipped(tmp_path, monkeypatch):
+    from core.api import runtime_api
+    from core.conversation_intelligence import project_memory_search as search_module
+
+    corrupt = tmp_path / "corrupt.sqlite3"
+    corrupt.write_bytes(b"not a database at all" * 10)
+    assert ProjectScopedMemorySearch.store_is_unreadable(corrupt) is True
+    assert ProjectScopedMemorySearch.store_is_unreadable(tmp_path / "missing.sqlite3") is False
+    monkeypatch.setattr(
+        search_module, "project_memory_store_paths", lambda: [("cognition", corrupt)]
+    )
+    response = runtime_api.search_project_memory(
+        project_id="AndreVazao/DGM-MAT", q="anything", limit=20
+    )
+    assert response["status"] == "store_unavailable"
+    assert response["stores_unavailable"] == ["cognition"]
+    assert response["project_id"] == "andrevazao/dgm-mat"
+
+
+def test_bind_response_echoes_canonical_project_id(tmp_path, monkeypatch):
+    from core.api import runtime_api
+    from core.conversation_intelligence import project_memory_search as search_module
+
+    db = tmp_path / "knowledge.sqlite3"
+    ConversationKnowledgeStore(db).save_intent(
+        UserIntent(intent_id="legacy", statement="canonical echo check")
+    )
+    monkeypatch.setattr(search_module, "project_memory_store_paths", lambda: [("cognition", db)])
+    response = runtime_api.bind_project_memory_record(runtime_api.ProjectMemoryBindRequest(
+        store="cognition", record_type="intent", record_id="legacy",
+        project_id="AndreVazao/DGM-MAT",
+    ))
+    assert response["project_id"] == "andrevazao/dgm-mat"

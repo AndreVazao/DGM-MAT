@@ -52,7 +52,9 @@ def project_memory_store_paths() -> list[tuple[str, Path]]:
     unique: list[tuple[str, Path]] = []
     seen: set[str] = set()
     for name, path in candidates:
-        identity = str(path.expanduser().resolve(strict=False)).casefold()
+        resolved = str(path.expanduser().resolve(strict=False))
+        # Only case-insensitive filesystems may collapse paths differing by case.
+        identity = resolved.casefold() if os.name == "nt" else resolved
         if identity in seen:
             continue
         seen.add(identity)
@@ -232,6 +234,24 @@ class ProjectScopedMemorySearch:
         except sqlite3.Error:
             return False
 
+    @staticmethod
+    def store_is_unreadable(database_path: str | Path) -> bool:
+        """True when a store file exists but is not a readable SQLite database.
+
+        A missing file or a valid database without knowledge tables is not
+        unreadable; it simply has nothing to search yet.
+        """
+        path = Path(database_path)
+        if not path.is_file():
+            return False
+        try:
+            uri = path.resolve().as_uri() + "?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=5) as db:
+                db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            return False
+        except sqlite3.Error:
+            return True
+
     def search(self, *, project_id: str, query: str, limit: int = 20) -> dict[str, Any]:
         project = canonical_project_id(project_id)
         if type(query) is not str or len(query) > self.MAX_QUERY_CHARS:
@@ -250,42 +270,58 @@ class ProjectScopedMemorySearch:
             except LookupError:
                 return {"items": [], "count": 0, "project_id": project, "query": query, "limit": limit,
                         "status": "index_unavailable", "source": "local_project_knowledge"}
-            candidates = db.execute(
-                "SELECT t.record_type, t.record_id, COUNT(DISTINCT t.token) AS matched_count "
-                "FROM knowledge_search_terms AS t "
-                "JOIN knowledge_project_bindings AS b "
-                "ON b.record_type=t.record_type AND b.record_id=t.record_id AND b.project_id=t.project_id "
-                "WHERE t.project_id=? AND t.token IN (" + placeholders + ") "
-                "GROUP BY t.record_type, t.record_id "
-                "ORDER BY matched_count DESC, t.record_type, t.record_id LIMIT ?",
-                (project, *tokens, min(limit * 20, 1000)),
-            ).fetchall()
-            for candidate in candidates:
-                record_type = candidate["record_type"]
-                table, id_column, text_columns = _RECORDS[record_type]
-                row = db.execute(
-                    "SELECT * FROM " + table + " WHERE " + id_column + "=?",
-                    (candidate["record_id"],),
-                ).fetchone()
-                if row is None:
-                    continue
-                row_data = dict(row)
-                haystack = " ".join(str(row_data[column] or "") for column in text_columns).casefold()
-                matched = [token for token in tokens if token in haystack]
-                if not matched:
-                    continue
-                record_id = row_data.pop(id_column)
-                for key in ("supersedes_json", "evidence_json", "schema_version", "created_at", "updated_at"):
-                    row_data.pop(key, None)
-                row_data.pop("statement", None)
-                row_data.pop("subject", None)
-                results.append({
-                    **row_data, "record_type": record_type, "record_id": record_id,
-                    "project_id": project,
-                    "text": " ".join(str(row[column] or "") for column in text_columns),
-                    "matched_terms": matched,
-                    "provenance": self._provenance(record_type, dict(row)),
-                })
+            # Page through candidates until the limit is filled with records
+            # whose current text still matches, so stale index rows cannot hide
+            # valid records beyond the first candidate page. The scan stays
+            # bounded even for a heavily stale index.
+            batch_size = min(limit * 20, 1000)
+            max_scanned = 10000
+            offset = 0
+            while len(results) < limit and offset < max_scanned:
+                candidates = db.execute(
+                    "SELECT t.record_type, t.record_id, COUNT(DISTINCT t.token) AS matched_count "
+                    "FROM knowledge_search_terms AS t "
+                    "JOIN knowledge_project_bindings AS b "
+                    "ON b.record_type=t.record_type AND b.record_id=t.record_id AND b.project_id=t.project_id "
+                    "WHERE t.project_id=? AND t.token IN (" + placeholders + ") "
+                    "GROUP BY t.record_type, t.record_id "
+                    "ORDER BY matched_count DESC, t.record_type, t.record_id LIMIT ? OFFSET ?",
+                    (project, *tokens, batch_size, offset),
+                ).fetchall()
+                if not candidates:
+                    break
+                offset += len(candidates)
+                for candidate in candidates:
+                    record_type = candidate["record_type"]
+                    table, id_column, text_columns = _RECORDS[record_type]
+                    row = db.execute(
+                        "SELECT * FROM " + table + " WHERE " + id_column + "=?",
+                        (candidate["record_id"],),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    row_data = dict(row)
+                    current_tokens = {
+                        token.casefold()
+                        for token in _TOKEN.findall(
+                            " ".join(str(row_data[column] or "") for column in text_columns)
+                        )
+                    }
+                    matched = [token for token in tokens if token in current_tokens]
+                    if not matched:
+                        continue
+                    record_id = row_data.pop(id_column)
+                    for key in ("supersedes_json", "evidence_json", "schema_version", "created_at", "updated_at"):
+                        row_data.pop(key, None)
+                    row_data.pop("statement", None)
+                    row_data.pop("subject", None)
+                    results.append({
+                        **row_data, "record_type": record_type, "record_id": record_id,
+                        "project_id": project,
+                        "text": " ".join(str(row[column] or "") for column in text_columns),
+                        "matched_terms": matched,
+                        "provenance": self._provenance(record_type, dict(row)),
+                    })
         results.sort(key=lambda item: (-len(item["matched_terms"]), item["record_type"], item["record_id"]))
         page = results[:limit]
         return {"items": page, "count": len(page), "project_id": project, "query": query, "limit": limit,
