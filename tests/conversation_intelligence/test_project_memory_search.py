@@ -394,7 +394,7 @@ def test_multi_record_binding_preflight_rejects_all_conflicts_before_any_save(tm
     proposals = {item["proposal_id"]: item for item in store.list_proposals()}
     assert proposals["capture-proposal"]["statement"] == "original captured proposal"
     assert index.search(project_id="Project/One", query="original captured intent")["count"] == 1
-    assert index.search(project_id="Project/One", query="original captured proposal")["count"] == 0
+    assert index.search(project_id="Project/One", query="proposal")["count"] == 0
 
 
 
