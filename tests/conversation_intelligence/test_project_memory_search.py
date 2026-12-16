@@ -395,3 +395,30 @@ def test_multi_record_binding_preflight_rejects_all_conflicts_before_any_save(tm
     assert proposals["capture-proposal"]["statement"] == "original captured proposal"
     assert index.search(project_id="Project/One", query="original captured intent")["count"] == 1
     assert index.search(project_id="Project/One", query="original captured proposal")["count"] == 0
+
+
+
+def test_runtime_search_combines_distinct_canonical_stores_without_cross_project_leakage(tmp_path, monkeypatch):
+    from core.api import runtime_api
+
+    cognition = tmp_path / "cognition.sqlite3"
+    hub = tmp_path / "hub.sqlite3"
+    cognition_store = ConversationKnowledgeStore(cognition)
+    hub_store = ConversationKnowledgeStore(hub)
+    cognition_store.save_intent(UserIntent(intent_id="runtime-intent", statement="runtime alpha evidence"))
+    hub_store.save_proposal(AIProposal(
+        proposal_id="hub-proposal", statement="hub beta proposal", source_conversation_id="meeting"
+    ))
+    ProjectScopedMemorySearch(cognition).bind_record("intent", "runtime-intent", "Project/One")
+    ProjectScopedMemorySearch(hub).bind_record("proposal", "hub-proposal", "Project/One")
+    monkeypatch.setattr(
+        "core.conversation_intelligence.project_memory_search.project_memory_store_paths",
+        lambda: [("cognition", cognition), ("dgm_hub", hub)],
+    )
+    result = runtime_api.search_project_memory(project_id="Project/One", q="alpha beta", limit=10)
+    assert result["count"] == 2
+    assert {(item["store"], item["record_type"]) for item in result["items"]} == {
+        ("cognition", "intent"), ("dgm_hub", "proposal")
+    }
+    isolated = runtime_api.search_project_memory(project_id="Project/Two", q="alpha beta", limit=10)
+    assert isolated["count"] == 0
