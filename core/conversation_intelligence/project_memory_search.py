@@ -13,7 +13,7 @@ _RECORDS = {
     "verified_fact": ("verified_facts", "fact_id", ("subject", "statement")),
 }
 _PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{1,127}$")
-_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}")
+_TOKEN = re.compile(r"[^\\W_][\\w.-]{1,63}", re.UNICODE)
 
 
 class ProjectScopedMemorySearch:
@@ -97,11 +97,15 @@ class ProjectScopedMemorySearch:
             if current is not None:
                 if current["project_id"] != project:
                     raise ValueError("project binding is immutable; explicit reviewed migration is required")
-                return
-            db.execute(
-                "INSERT INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
-                (record_type, record_id, project),
-            )
+                db.execute(
+                    "DELETE FROM knowledge_search_terms WHERE project_id=? AND record_type=? AND record_id=?",
+                    (project, record_type, record_id),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
+                    (record_type, record_id, project),
+                )
             text = " ".join(str(row[column] or "") for column in text_columns)
             tokens = {token.casefold() for token in _TOKEN.findall(text)}
             db.executemany(
