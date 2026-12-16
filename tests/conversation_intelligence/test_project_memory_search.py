@@ -298,3 +298,80 @@ def test_bind_response_echoes_canonical_project_id(tmp_path, monkeypatch):
         project_id="AndreVazao/DGM-MAT",
     ))
     assert response["project_id"] == "andrevazao/dgm-mat"
+
+
+
+def test_intent_save_and_project_binding_roll_back_together_on_conflict(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="atomic-intent", statement="original project alpha"), project_id="Project/One")
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_intent(UserIntent(intent_id="atomic-intent", statement="partial rewrite beta"), project_id="Project/Two")
+    saved = store.get_intent("atomic-intent")
+    assert saved["statement"] == "original project alpha"
+    index = ProjectScopedMemorySearch(db, read_only=True)
+    assert index.search(project_id="Project/One", query="original alpha")["count"] == 1
+    assert index.search(project_id="Project/Two", query="partial rewrite")["count"] == 0
+
+
+def test_proposal_save_and_project_binding_roll_back_together_on_conflict(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    proposal = AIProposal(proposal_id="atomic-proposal", statement="proposal original", source_conversation_id="meeting")
+    store.save_proposal(proposal, project_id="Project/One")
+    changed = AIProposal(proposal_id="atomic-proposal", statement="proposal changed", source_conversation_id="meeting")
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_proposal(changed, project_id="Project/Two")
+    saved = {item["proposal_id"]: item for item in store.list_proposals()}["atomic-proposal"]
+    assert saved["statement"] == "proposal original"
+    assert ProjectScopedMemorySearch(db, read_only=True).search(
+        project_id="Project/One", query="proposal original"
+    )["count"] == 1
+
+
+def test_hub_decision_and_accepted_proposal_binding_are_one_transaction(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    proposal = AIProposal(proposal_id="hub-proposal", statement="hub proposal", source_conversation_id="meeting")
+    store.save_proposal(proposal, project_id="Project/Other")
+    decision = UserDecision(
+        decision_id="hub-decision", statement="APPROVED: decision", status="confirmed",
+        source_conversation_id="meeting", confirmed_by_user=True,
+    )
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_decision_with_proposals(
+            decision, accepted_proposal_ids=["hub-proposal"], project_id="Project/One"
+        )
+    assert store.get_decision("hub-decision") is None
+    saved_proposal = {item["proposal_id"]: item for item in store.list_proposals()}["hub-proposal"]
+    assert saved_proposal["accepted"] is None
+    assert saved_proposal["decision_id"] is None
+
+
+def test_verified_fact_invalid_project_or_schema_fails_before_fact_write(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    with pytest.raises(ValueError, match="project_id"):
+        store.save_verified_fact(_fact("invalid-scope"), project_id="../invalid")
+    assert store.get_verified_fact("invalid-scope") is None
+
+    broken = tmp_path / "broken.sqlite3"
+    broken_store = ConversationKnowledgeStore(broken)
+    with sqlite3.connect(broken) as connection:
+        connection.execute("CREATE TABLE knowledge_project_bindings (wrong TEXT)")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        broken_store.save_verified_fact(_fact("schema-failure"), project_id="Project/One")
+    assert broken_store.get_verified_fact("schema-failure") is None
+
+
+def test_verified_fact_and_project_binding_are_atomic_and_immutable(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    fact = _fact("atomic-fact", "verified atomic fact statement")
+    store.save_verified_fact(fact, project_id="Project/One")
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_verified_fact(fact, project_id="Project/Two")
+    assert store.get_verified_fact("atomic-fact") is not None
+    index = ProjectScopedMemorySearch(db, read_only=True)
+    assert index.search(project_id="Project/One", query="verified atomic")["count"] == 1
+    assert index.search(project_id="Project/Two", query="verified atomic")["count"] == 0
