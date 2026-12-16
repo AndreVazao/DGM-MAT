@@ -90,6 +90,7 @@ def test_proposal_is_linked_to_immutable_provider_event(tmp_path, monkeypatch):
         api.HubMeetingProposalRequest(
             source_event_id=provider_event["event_id"],
             statement="Separar observação e decisão.",
+            project_id="AndreVazao/DGM-MAT",
         ),
     )
 
