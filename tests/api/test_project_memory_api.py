@@ -87,7 +87,7 @@ def test_project_memory_http_auth_and_operator_binding_are_enforced(monkeypatch,
             "project_id": "Project/One",
         },
     )
-    assert bound.status_code == 200, bound.text
+    assert bound.status_code == 201, bound.text
     assert bound.json()["project_id"] == "project/one"
 
     found = client.get(
