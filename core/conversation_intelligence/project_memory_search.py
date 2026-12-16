@@ -204,6 +204,30 @@ class ProjectScopedMemorySearch:
             [(project, record_type, record_id, token) for token in tokens],
         )
 
+    def validate_bindings_available(
+        self, records: Iterable[tuple[str, str]], project_id: str
+    ) -> None:
+        """Preflight every immutable binding conflict before a multi-record producer writes."""
+        if self.read_only:
+            raise RuntimeError("read-only search instance cannot validate write bindings")
+        project = canonical_project_id(project_id)
+        requested = list(records)
+        with self._connect() as db:
+            self._validate_existing_schema(db)
+            for record_type, record_id in requested:
+                if record_type not in _RECORDS:
+                    raise ValueError("unsupported knowledge record type")
+                if type(record_id) is not str or not record_id.strip() or len(record_id) > 200:
+                    raise ValueError("record_id must be a bounded non-empty string")
+                current = db.execute(
+                    "SELECT project_id FROM knowledge_project_bindings WHERE record_type=? AND record_id=?",
+                    (record_type, record_id),
+                ).fetchone()
+                if current is not None and current["project_id"] != project:
+                    raise ValueError(
+                        "project binding is immutable; multi-record producer preflight rejected before writes"
+                    )
+
     def bind_record(self, record_type: str, record_id: str, project_id: str) -> None:
         self.bind_records([(record_type, record_id)], project_id)
 
