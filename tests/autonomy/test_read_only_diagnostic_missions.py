@@ -215,3 +215,80 @@ def test_system_summary_is_queued_and_auto_approved_when_prerequisites_exist(tmp
     assert mission.metadata["executor_readiness"]["command_readiness"]["allowed_root_available"] is True
     assert action["status"] == "APPROVED"
     assert action["is_approved"] is True
+
+
+@pytest.mark.parametrize(
+    ("goal", "missing_executable", "reason_fragment"),
+    [
+        ("show system summary", "powershell", "PowerShell"),
+        ("show active AI engines", "powershell", "PowerShell"),
+        ("check Ollama status", "ollama", "ollama"),
+        ("check Claude Code version", "claude", "claude"),
+    ],
+)
+def test_each_host_diagnostic_waits_when_its_executable_is_missing(
+    tmp_path, monkeypatch, goal, missing_executable, reason_fragment
+):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        engine.command_executor,
+        "which",
+        lambda name: None if name in {missing_executable, "pwsh"} else f"/test-bin/{name}",
+    )
+
+    mission = engine.create_mission(goal, "Missing executable readiness matrix")
+
+    assert mission.status is MissionStatus.WAITING_FOR_CAPABILITY
+    assert mission.metadata["executor_readiness"]["reason_code"] == "COMMAND_UNAVAILABLE"
+    assert reason_fragment in mission.metadata["executor_readiness"]["reason"]
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert not engine.action_queue.list_mission_execution_actions()
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "show system summary",
+        "show active AI engines",
+        "check Ollama status",
+        "check Claude Code version",
+    ],
+)
+def test_each_host_diagnostic_waits_when_allowed_root_is_missing(
+    tmp_path, monkeypatch, goal
+):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+    engine.command_executor.allowed_roots = ((tmp_path / "not-created").resolve(),)
+
+    mission = engine.create_mission(goal, "Missing allowed root readiness matrix")
+
+    assert mission.status is MissionStatus.WAITING_FOR_CAPABILITY
+    assert mission.metadata["executor_readiness"]["reason_code"] == "ALLOWED_ROOT_UNAVAILABLE"
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert not engine.action_queue.list_mission_execution_actions()
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "show system summary",
+        "show active AI engines",
+        "check Ollama status",
+        "check Claude Code version",
+    ],
+)
+def test_each_host_diagnostic_is_ready_when_executable_and_root_exist(
+    tmp_path, monkeypatch, goal
+):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+
+    mission = engine.create_mission(goal, "Available host diagnostic readiness matrix")
+
+    action = engine.action_queue.get_action(mission.metadata["action_id"])
+    assert mission.status is MissionStatus.QUEUED
+    assert mission.metadata["executor_readiness"]["status"] == "READY"
+    assert mission.metadata["executor_readiness"]["command_readiness"]["allowed_root_available"] is True
+    assert action["status"] == "APPROVED"
+    assert action["is_approved"] is True
