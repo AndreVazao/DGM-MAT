@@ -1,0 +1,43 @@
+---
+name: Runtime Validation
+
+"on":
+  workflow_dispatch:
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Startup Bootstrap Validation
+        env:
+          PYTHONPATH: .
+        run: python scripts/runtime_smoke_test.py
+      - name: Master Runtime Validation
+        env:
+          PYTHONPATH: .
+        run: pytest tests/runtime/ -v
+      - name: Runtime Daemon Validation
+        env:
+          PYTHONPATH: .
+        run: pytest tests/runtime_daemon/ -v
+      - name: Operational Validation
+        env:
+          PYTHONPATH: .
+        run: pytest tests/operational/ -v
+      - name: Platform Health Assertions
+        run: |
+          ls -d .runtime || \
+            (echo "Error: .runtime directory not found" && false)

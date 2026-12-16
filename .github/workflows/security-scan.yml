@@ -1,0 +1,29 @@
+---
+name: Security Scan
+
+"on":
+  workflow_dispatch:
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install security tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit pip-audit safety
+      - name: Run Bandit
+        run: bandit -r core/ shared/ cockpit/ -ll
+      - name: Run pip-audit
+        run: pip-audit --desc on || true
+      - name: Run Safety
+        run: safety check || true

@@ -1,0 +1,12 @@
+{
+  "name": "DGM-MAT-OS",
+  "role": "core",
+  "version": "0.1.0",
+  "dependencies": [],
+  "metadata": {},
+  "imports": [
+    "gpt4free",
+    "AIClient2API",
+    "n8n"
+  ]
+}

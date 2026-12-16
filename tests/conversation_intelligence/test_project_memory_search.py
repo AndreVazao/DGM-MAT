@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+from core.conversation_intelligence.models import AIProposal, UserDecision, UserIntent, VerifiedFact
+from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+
+
+def _fact(fact_id="fact-1", statement="Verified installer build passed"):
+    return VerifiedFact(
+        fact_id=fact_id, subject="DGM-MAT installer", statement=statement, scope="repository",
+        source_type="git_commit", source_ref="https://github.com/AndreVazao/DGM-MAT/commit/" + "a" * 40,
+        source_sha="a" * 40, observed_at="2026-12-15T10:00:00Z",
+        verified_at="2026-12-15T10:01:00Z", verified_by="automation:test",
+        evidence=["commit:" + "a" * 40],
+    )
+
+
+def test_project_search_isolation_and_unbound_legacy_exclusion(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="intent-a", statement="private alpha note"))
+    store.save_intent(UserIntent(intent_id="intent-b", statement="private beta note"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "intent-a", "AndreVazao/DGM-MAT")
+    index.bind_record("intent", "intent-b", "Other/Project")
+    assert [x["record_id"] for x in index.search(project_id="AndreVazao/DGM-MAT", query="private alpha")["items"]] == ["intent-a"]
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="beta")["count"] == 0
+
+
+def test_search_preserves_four_record_types_and_provenance(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="i", statement="common searchable phrase", source_conversation_id="conv-u", source_message_id="msg-u"))
+    store.save_proposal(AIProposal(proposal_id="p", statement="common searchable phrase", source_conversation_id="conv-ai", source_message_id="msg-ai"))
+    store.save_decision(UserDecision(decision_id="d", statement="common searchable phrase", source_conversation_id="conv-d", source_message_id="msg-d", confirmed_by_user=True, status="confirmed"))
+    store.save_verified_fact(_fact(statement="common searchable phrase"))
+    index = ProjectScopedMemorySearch(db)
+    for kind, record_id in [("intent", "i"), ("proposal", "p"), ("decision", "d"), ("verified_fact", "fact-1")]:
+        index.bind_record(kind, record_id, "AndreVazao/DGM-MAT")
+    result = index.search(project_id="AndreVazao/DGM-MAT", query="common searchable", limit=10)
+    assert {item["record_type"] for item in result["items"]} == {"intent", "proposal", "decision", "verified_fact"}
+    by_type = {item["record_type"]: item for item in result["items"]}
+    assert by_type["intent"]["provenance"]["source_message_id"] == "msg-u"
+    assert by_type["proposal"]["provenance"]["kind"] == "ai_proposal"
+    assert by_type["decision"]["provenance"]["confirmed_by_user"] is True
+    assert by_type["verified_fact"]["provenance"]["kind"] == "verified_fact"
+    assert by_type["verified_fact"]["provenance"]["source_type"] == "git_commit"
+    assert by_type["proposal"]["provenance"]["kind"] != by_type["verified_fact"]["provenance"]["kind"]
+
+
+def test_search_limits_empty_query_no_results_and_empty_store(tmp_path):
+    db = tmp_path / "empty.sqlite3"
+    index = ProjectScopedMemorySearch(db)
+    assert index.search(project_id="Project/One", query="")["status"] == "empty_query"
+    assert index.search(project_id="Project/One", query="not present")["status"] == "no_results"
+    with pytest.raises(ValueError, match="between 1 and 50"):
+        index.search(project_id="Project/One", query="x", limit=51)
+    with pytest.raises(ValueError):
+        index.search(project_id="Project/One", query="x", limit=0)
+
+
+def test_binding_is_explicit_immutable_and_requires_existing_record(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    ConversationKnowledgeStore(db).save_intent(UserIntent(intent_id="i", statement="explicitly assigned"))
+    index = ProjectScopedMemorySearch(db)
+    with pytest.raises(ValueError, match="does not exist"):
+        index.bind_record("intent", "missing", "Project/One")
+    index.bind_record("intent", "i", "Project/One")
+    index.bind_record("intent", "i", "Project/One")
+    with pytest.raises(ValueError, match="immutable"):
+        index.bind_record("intent", "i", "Project/Two")
+
+
+def test_additive_project_binding_migration_preserves_legacy_rows_fail_closed(tmp_path):
+    db = tmp_path / "legacy.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="legacy", statement="legacy content must remain preserved"))
+    index = ProjectScopedMemorySearch(db)
+    assert index.search(project_id="Project/One", query="legacy content")["count"] == 0
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT statement FROM user_intents WHERE intent_id='legacy'").fetchone()[0] == "legacy content must remain preserved"
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(knowledge_project_bindings)")}
+        assert {"record_type", "record_id", "project_id"}.issubset(columns)
+
+
+def test_unicode_portuguese_terms_and_explicit_reindex_after_record_update(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="pt", statement="memória pesquisável com decisão explícita"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "pt", "AndreVazao/DGM-MAT")
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="memória pesquisável")["count"] == 1
+    store.save_intent(UserIntent(intent_id="pt", statement="memória pesquisável com evidência atualizada"))
+    index.bind_record("intent", "pt", "AndreVazao/DGM-MAT")
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="decisão explícita")["count"] == 0
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="evidência atualizada")["count"] == 1
+
+
+def test_stale_index_entry_never_returns_updated_record_under_old_terms(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="i", statement="zebra original wording"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "i", "Project/One")
+    # Record updated without explicit reindexing: old terms must not
+    # surface the new text as a match.
+    store.save_intent(UserIntent(intent_id="i", statement="giraffe replaced wording"))
+    result = index.search(project_id="Project/One", query="zebra original")
+    assert result["count"] == 0
+    assert result["status"] == "no_results"

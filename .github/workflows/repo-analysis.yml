@@ -1,0 +1,19 @@
+---
+name: Repository Analysis
+
+"on":
+  workflow_dispatch:
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run repo analysis
+        run: PYTHONPATH=. python3 -m core.autonomy.repo_analysis_pipeline

@@ -1,0 +1,20 @@
+{
+  "version": "1.1.0",
+  "last_updated": "2024-05-23T12:00:00Z",
+  "repositories": [
+    {
+      "name": "DGM-MAT",
+      "role": "CORE",
+      "status": "healthy"
+    },
+    {
+      "name": "DGM-MAT-Agents",
+      "role": "AGENTS",
+      "status": "healthy"
+    }
+  ],
+  "topology": {
+    "active_branches": ["main", "dev"],
+    "health_score": 88.5
+  }
+}
