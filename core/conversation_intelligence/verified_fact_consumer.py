@@ -17,7 +17,6 @@ _READ_ONLY_HANDLERS = frozenset({
     "list_repositories",
     "architecture_summary",
     "repository_status",
-    "conversation_search",
     "local_research",
     "system_summary",
     "engines_inventory",
@@ -65,6 +64,9 @@ def record_completed_readonly_mission(
         return False
     if checkpoint.get("status") != "COMPLETED":
         return False
+    checkpoint_updated_at = checkpoint.get("updated_at")
+    if not isinstance(checkpoint_updated_at, str) or not checkpoint_updated_at.strip():
+        return False
     goal = checkpoint.get("goal")
     if not isinstance(goal, str) or not goal.strip():
         return False
@@ -107,18 +109,44 @@ def record_completed_readonly_mission(
     elif handler in {"conversation_search", "local_research"} and result.get("external_calls", 0) != 0:
         return False
 
-    digest = hashlib.sha256(raw).hexdigest()
+    # Hash only the fixed receipt envelope, never free-form goal/output or any
+    # conversation/model text that may also be present in the mission checkpoint.
+    receipt = {
+        "schema": "dgm-mat.readonly-mission-receipt.v1",
+        "mission_id": mission_id,
+        "status": "COMPLETED",
+        "updated_at": checkpoint_updated_at,
+        "action_id": action_id,
+        "handler": handler,
+    }
+    if handler in _ORGANIZATION_HANDLERS:
+        receipt.update({
+            "task_id": result["task_id"],
+            "repository_id": result["repository_id"],
+            "worker_message_id": result["message_id"],
+            "read_only": True,
+            "code_mutation": False,
+        })
+    elif handler in {"system_summary", "engines_inventory", "ollama_status", "claude_status"}:
+        receipt.update({
+            "command_id": result["command_id"],
+            "risk": "READ",
+            "returncode": 0,
+            "elevated": False,
+        })
+    digest = hashlib.sha256(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
     observed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-    fact_id = f"runtime-{mission_id}-{digest[:16]}"
+    fact_id = f"runtime-{mission_id}"
     evidence = [
-        f"mission:{mission_id}#probe:checkpoint-sha256:{digest}",
-        f"checkpoint:status=COMPLETED",
+        f"mission:{mission_id}#probe:receipt-sha256:{digest}",
+        "checkpoint:status=COMPLETED",
         f"handler:{handler}",
         f"queue-action:{action_id}",
     ]
     if handler in _ORGANIZATION_HANDLERS:
         evidence.append(f"worker-receipt:{result['message_id']}")
-
     store = ConversationKnowledgeStore(knowledge_database or verified_fact_database_path())
     existing = store.get_verified_fact(fact_id)
     fact = VerifiedFact(
