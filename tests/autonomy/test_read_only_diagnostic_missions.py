@@ -3,6 +3,7 @@ import pytest
 from core.autonomy.mission_engine import MissionEngine
 from core.autonomy.mission_intent_router import classify_mission_intent
 from core.autonomy.mission_models import MissionStatus
+from core.operations.command_executor import CommandExecutor
 
 
 @pytest.mark.parametrize(
@@ -41,6 +42,12 @@ def test_mutating_clause_prevents_read_only_auto_approval():
 def _make_test_engine(tmp_path, monkeypatch):
     engine = MissionEngine()
     engine.missions_path = tmp_path
+    engine.command_executor.allowed_roots = (tmp_path.resolve(),)
+    monkeypatch.setattr(
+        engine.command_executor,
+        "which",
+        lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh"} else None,
+    )
     monkeypatch.setattr(engine, "_sync_state", lambda mission: None)
     monkeypatch.setattr(engine, "_emit_mission_result", lambda mission, result: None)
     monkeypatch.setattr(engine, "_record_execution_observation", lambda mission, result, status: None)
@@ -151,3 +158,60 @@ def test_diagnostic_failure_never_finishes_mission_as_completed(
     assert mission.status is not MissionStatus.COMPLETED
     assert mission.metadata.get("completed_at")
     assert mission.metadata.get("result", {}).get("status") == "failed"
+
+
+def test_diagnostic_readiness_checks_command_without_running_it(tmp_path):
+    calls = []
+    executor = CommandExecutor(
+        allowed_roots=[tmp_path],
+        which=lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh"} else None,
+        runner=lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    readiness = executor.readiness("system.summary")
+
+    assert readiness["status"] == "READY"
+    assert readiness["allowed_root_available"] is True
+    assert readiness["executable"] == "pwsh"
+    assert calls == []
+
+
+def test_system_summary_waits_when_power_shell_is_missing(tmp_path, monkeypatch):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine.command_executor, "which", lambda name: None)
+
+    mission = engine.create_mission("show system summary", "PowerShell missing readiness regression")
+
+    assert mission.status is MissionStatus.WAITING_FOR_CAPABILITY
+    assert mission.metadata["executor_readiness"]["reason_code"] == "COMMAND_UNAVAILABLE"
+    assert "PowerShell" in mission.metadata["executor_readiness"]["reason"]
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert not engine.action_queue.list_mission_execution_actions()
+
+
+def test_system_summary_waits_when_allowed_root_is_missing(tmp_path, monkeypatch):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+    engine.command_executor.allowed_roots = ((tmp_path / "not-created").resolve(),)
+
+    mission = engine.create_mission("show system summary", "Allowed root missing readiness regression")
+
+    assert mission.status is MissionStatus.WAITING_FOR_CAPABILITY
+    assert mission.metadata["executor_readiness"]["reason_code"] == "ALLOWED_ROOT_UNAVAILABLE"
+    assert "No configured allowed root exists" in mission.metadata["executor_readiness"]["reason"]
+    assert mission.metadata["approval_blocked"] is True
+    assert "action_id" not in mission.metadata
+    assert not engine.action_queue.list_mission_execution_actions()
+
+
+def test_system_summary_is_queued_and_auto_approved_when_prerequisites_exist(tmp_path, monkeypatch):
+    engine = _make_test_engine(tmp_path, monkeypatch)
+
+    mission = engine.create_mission("show system summary", "Available executor readiness regression")
+
+    action = engine.action_queue.get_action(mission.metadata["action_id"])
+    assert mission.status is MissionStatus.QUEUED
+    assert mission.metadata["executor_readiness"]["status"] == "READY"
+    assert mission.metadata["executor_readiness"]["command_readiness"]["allowed_root_available"] is True
+    assert action["status"] == "APPROVED"
+    assert action["is_approved"] is True
