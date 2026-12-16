@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+from core.conversation_intelligence.models import VerifiedFact
+from core.storage.storage_manager import storage_manager
+
+
+_READ_ONLY_HANDLERS = frozenset({
+    "list_repositories",
+    "architecture_summary",
+    "repository_status",
+    "conversation_search",
+    "local_research",
+    "system_summary",
+    "engines_inventory",
+    "ollama_status",
+    "claude_status",
+    "organization_repository_inventory",
+    "organization_python_source_analysis",
+    "organization_python_test_inventory",
+})
+_ORGANIZATION_HANDLERS = frozenset({
+    "organization_repository_inventory",
+    "organization_python_source_analysis",
+    "organization_python_test_inventory",
+})
+_MISSION_ID = re.compile(r"^mission_[0-9a-f]{8}$")
+
+
+def verified_fact_database_path() -> Path:
+    return storage_manager.get_path("cognition") / "conversation_intelligence" / "knowledge.sqlite3"
+
+
+def record_completed_readonly_mission(
+    mission_checkpoint: str | Path,
+    *,
+    knowledge_database: str | Path | None = None,
+) -> bool:
+    """Record only a completed, durable, governed read-only mission checkpoint.
+
+    This adapter is the sole runtime writer. It hashes the exact persisted checkpoint,
+    never consumes conversation/AI prose as evidence, and treats verified_by as
+    attribution metadata (not authenticated identity). The underlying store validates
+    provenance shape; this adapter supplies the independently persisted receipt.
+    """
+    checkpoint_path = Path(mission_checkpoint)
+    try:
+        raw = checkpoint_path.read_bytes()
+        checkpoint = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+
+    if not isinstance(checkpoint, dict):
+        return False
+    mission_id = checkpoint.get("mission_id")
+    if not isinstance(mission_id, str) or not _MISSION_ID.fullmatch(mission_id):
+        return False
+    if checkpoint.get("status") != "COMPLETED":
+        return False
+
+    metadata = checkpoint.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    action_id = metadata.get("action_id")
+    if type(action_id) is not int or action_id < 1:
+        return False
+    result = metadata.get("result")
+    if not isinstance(result, dict):
+        return False
+    handler = result.get("handler")
+    if not isinstance(handler, str) or handler not in _READ_ONLY_HANDLERS:
+        return False
+
+    if handler in _ORGANIZATION_HANDLERS:
+        if (
+            result.get("durable_receipt") is not True
+            or not isinstance(result.get("message_id"), str)
+            or not result["message_id"].strip()
+            or not isinstance(result.get("task_id"), str)
+            or not result["task_id"].strip()
+            or not isinstance(result.get("repository_id"), str)
+            or not result["repository_id"].strip()
+            or result.get("read_only") is not True
+            or result.get("code_mutation") is not False
+        ):
+            return False
+    elif result.get("read_only") is not True:
+        # Diagnostic and repository handlers must explicitly attest their fixed
+        # read-only contract in the executor result envelope.
+        return False
+
+    digest = hashlib.sha256(raw).hexdigest()
+    observed_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    fact_id = f"runtime-{mission_id}-{digest[:16]}"
+    evidence = [
+        f"mission:{mission_id}#probe:checkpoint-sha256:{digest}",
+        f"checkpoint:status=COMPLETED",
+        f"handler:{handler}",
+        f"queue-action:{action_id}",
+    ]
+    if handler in _ORGANIZATION_HANDLERS:
+        evidence.append(f"worker-receipt:{result['message_id']}")
+
+    store = ConversationKnowledgeStore(knowledge_database or verified_fact_database_path())
+    existing = store.get_verified_fact(fact_id)
+    fact = VerifiedFact(
+        fact_id=fact_id,
+        subject=f"mission:{mission_id}",
+        statement=f"Governed read-only handler {handler} completed with a durable mission checkpoint.",
+        scope="runtime",
+        source_type="runtime_probe",
+        source_ref=f"mission:{mission_id}",
+        source_sha=None,
+        observed_at=observed_at if existing is None else existing["observed_at"],
+        verified_at=observed_at if existing is None else existing["verified_at"],
+        verified_by="dgm-mat.runtime.mission-engine",
+        evidence=evidence,
+        confidence=1.0,
+    )
+    store.save_verified_fact(fact)
+    return existing is None
