@@ -375,3 +375,23 @@ def test_verified_fact_and_project_binding_are_atomic_and_immutable(tmp_path):
     index = ProjectScopedMemorySearch(db, read_only=True)
     assert index.search(project_id="Project/One", query="verified atomic")["count"] == 1
     assert index.search(project_id="Project/Two", query="verified atomic")["count"] == 0
+
+
+
+def test_multi_record_binding_preflight_rejects_all_conflicts_before_any_save(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="capture-intent", statement="original captured intent"), project_id="Project/One")
+    store.save_proposal(AIProposal(
+        proposal_id="capture-proposal", statement="original captured proposal", source_conversation_id="capture"
+    ), project_id="Project/Two")
+    index = ProjectScopedMemorySearch(db)
+    with pytest.raises(ValueError, match="preflight rejected"):
+        index.validate_bindings_available(
+            [("intent", "capture-intent"), ("proposal", "capture-proposal")], "Project/One"
+        )
+    assert store.get_intent("capture-intent")["statement"] == "original captured intent"
+    proposals = {item["proposal_id"]: item for item in store.list_proposals()}
+    assert proposals["capture-proposal"]["statement"] == "original captured proposal"
+    assert index.search(project_id="Project/One", query="original captured intent")["count"] == 1
+    assert index.search(project_id="Project/One", query="original captured proposal")["count"] == 0
