@@ -529,12 +529,7 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     evidence=[evidence_ref],
                     confidence=0.35,
                     reviewed_by_user=False,
-                ))
-                if payload.project_id:
-                    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
-                    ProjectScopedMemorySearch(knowledge.database_path).bind_record(
-                        "intent", intent_id, payload.project_id
-                    )
+                ), project_id=payload.project_id)
                 intent_ids.append(intent_id)
                 intent_evidence.append(evidence_ref)
                 if CONFIRMATION_MARKERS.search(content):
@@ -554,12 +549,7 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     source_message_id=message_id,
                     accepted=None,
                     decision_id=None,
-                ))
-                if payload.project_id:
-                    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
-                    ProjectScopedMemorySearch(knowledge.database_path).bind_record(
-                        "proposal", proposal_id, payload.project_id
-                    )
+                ), project_id=payload.project_id)
                 proposal_ids.append(proposal_id)
                 proposal_evidence.append(evidence_ref)
 
@@ -604,10 +594,16 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
         index_summary["confirmed_decisions_created"] = 0
         index_status = "indexed"
     except Exception as exc:
-        # Archival integrity is independent from intelligence indexing. Keep the
-        # raw capture and allow a later indexing retry; never lose a good archive.
+        # The immutable raw archive remains recoverable, but a scoped capture must
+        # never return success while its project binding is missing or uncertain.
         index_status = "failed"
         index_summary = {"error_type": type(exc).__name__}
+        if payload.project_id is not None:
+            raise HTTPException(
+                status_code=503,
+                detail=("Conversation archive is durable, but project-scoped knowledge indexing "
+                        "did not complete; retry the same capture after resolving the reported store error."),
+            ) from exc
 
     vault_status = "not_configured"
     vault_raw_archive_path = None
