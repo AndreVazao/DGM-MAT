@@ -46,7 +46,7 @@ def _make_test_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(
         engine.command_executor,
         "which",
-        lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh"} else None,
+        lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh", "ollama", "claude"} else None,
     )
     monkeypatch.setattr(engine, "_sync_state", lambda mission: None)
     monkeypatch.setattr(engine, "_emit_mission_result", lambda mission, result: None)
