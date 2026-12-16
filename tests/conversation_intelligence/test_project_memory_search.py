@@ -166,3 +166,29 @@ def test_production_mission_api_passes_explicit_project_id(monkeypatch):
     ))
     assert result["status"] == "success"
     assert captured["project_id"] == "AndreVazao/DGM-MAT"
+
+
+def test_operator_binding_surface_is_classified_as_operator():
+    from core.api.security_policy import SecurityScope, classify_route
+    route = classify_route("/runtime/memory/bind", ("POST",))
+    assert route is not None
+    assert route.scope is SecurityScope.OPERATOR
+
+
+def test_operator_binding_surface_binds_existing_record_without_inference(tmp_path, monkeypatch):
+    from core.api import runtime_api
+    from core.conversation_intelligence import project_memory_search as search_module
+
+    db = tmp_path / "knowledge.sqlite3"
+    ConversationKnowledgeStore(db).save_intent(
+        UserIntent(intent_id="operator-bound", statement="explicitly reviewed content")
+    )
+    monkeypatch.setattr(search_module, "project_memory_store_paths", lambda: [("cognition", db)])
+    response = runtime_api.bind_project_memory_record(runtime_api.ProjectMemoryBindRequest(
+        store="cognition", record_type="intent", record_id="operator-bound",
+        project_id="AndreVazao/DGM-MAT",
+    ))
+    assert response["status"] == "bound"
+    assert ProjectScopedMemorySearch(db, read_only=True).search(
+        project_id="andrevazao/dgm-mat", query="reviewed content"
+    )["count"] == 1
