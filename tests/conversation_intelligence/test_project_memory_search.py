@@ -192,3 +192,14 @@ def test_operator_binding_surface_binds_existing_record_without_inference(tmp_pa
     assert ProjectScopedMemorySearch(db, read_only=True).search(
         project_id="andrevazao/dgm-mat", query="reviewed content"
     )["count"] == 1
+
+
+def test_sql_injection_shaped_query_remains_data_and_cannot_escape_project_filter(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="secret", statement="private project content"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "secret", "Project/One")
+    result = index.search(project_id="Project/Two", query="' OR 1=1 --")
+    assert result["count"] == 0
+    assert result["status"] == "no_results"
