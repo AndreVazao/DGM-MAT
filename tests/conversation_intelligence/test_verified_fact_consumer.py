@@ -10,7 +10,7 @@ def _checkpoint(path, *, status="COMPLETED", handler="architecture_summary", **r
     result.update(result_updates)
     payload = {
         "mission_id": "mission_1234abcd",
-        "goal": "summarize architecture" if handler == "architecture_summary" else "inventory python tests for repository DGM-MAT",
+        "goal": "summarize architecture" if handler == "architecture_summary" else "inventory python tests in repository DGM-MAT",
         "status": status,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "metadata": {"action_id": 41, "result": result},
