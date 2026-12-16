@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 _RECORDS = {
     "intent": ("user_intents", "intent_id", ("statement",)),
@@ -29,11 +30,41 @@ def canonical_project_id(project_id: str) -> str:
     return value
 
 
+def project_memory_store_paths() -> list[tuple[str, Path]]:
+    """Canonical typed knowledge stores; raw archives and domain JSON are intentionally excluded."""
+    from core.storage.storage_manager import storage_manager
+    from core.conversation_intelligence.verified_fact_consumer import verified_fact_database_path
+
+    candidates = [
+        ("cognition", verified_fact_database_path()),
+        ("dgm_hub", storage_manager.base_path / "tasks" / "hub_meeting_observer.sqlite3"),
+    ]
+    try:
+        from core.vault import VaultCatalog
+        vault_root = Path(os.environ.get("DGM_VAULT_PATH") or VaultCatalog.default_root())
+        candidates.append((
+            "vault_chrome_knowledge",
+            vault_root / "runtime" / "cognition" / "conversation_intelligence" / "knowledge.sqlite3",
+        ))
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+
+    unique: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for name, path in candidates:
+        identity = str(path.expanduser().resolve(strict=False)).casefold()
+        if identity in seen:
+            continue
+        seen.add(identity)
+        unique.append((name, path))
+    return unique
+
+
 class ProjectScopedMemorySearch:
     """Bounded local lexical search over explicitly project-bound knowledge records.
 
-    Construct with read_only=True for query paths. That mode never creates files,
-    directories, tables, indexes, or migrations.
+    read_only=True opens existing databases in SQLite read-only mode and never
+    creates files, directories, tables, indexes, or migrations.
     """
 
     MAX_QUERY_CHARS = 200
@@ -49,6 +80,8 @@ class ProjectScopedMemorySearch:
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
+            if not self.database_path.is_file():
+                raise FileNotFoundError(self.database_path)
             uri = self.database_path.resolve().as_uri() + "?mode=ro"
             db = sqlite3.connect(uri, uri=True, timeout=10)
         else:
@@ -61,34 +94,31 @@ class ProjectScopedMemorySearch:
     @staticmethod
     def _validate_existing_schema(db: sqlite3.Connection) -> None:
         expected = {
-            "knowledge_project_bindings": _BINDING_COLUMNS,
-            "knowledge_search_terms": _TERM_COLUMNS,
+            "knowledge_project_bindings": (_BINDING_COLUMNS, ["record_type", "record_id"]),
+            "knowledge_search_terms": (_TERM_COLUMNS, ["project_id", "record_type", "record_id", "token"]),
         }
-        for table, required in expected.items():
+        existing = {row["name"] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        for table, (required, wanted_pk) in expected.items():
+            if table not in existing:
+                raise LookupError("project search index has not been initialized")
             info = db.execute("PRAGMA table_info(" + table + ")").fetchall()
             columns = {row["name"] for row in info}
             if not required.issubset(columns):
                 raise RuntimeError(f"incompatible {table} schema; refusing silent reuse")
             primary_key = [row["name"] for row in sorted(info, key=lambda row: row["pk"]) if row["pk"]]
-            wanted = (["record_type", "record_id"] if table == "knowledge_project_bindings"
-                      else ["project_id", "record_type", "record_id", "token"])
-            if primary_key != wanted:
+            if primary_key != wanted_pk:
                 raise RuntimeError(f"incompatible {table} primary key; refusing silent reuse")
 
     def _ensure_schema(self) -> None:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = {
-                row["name"] for row in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            if "knowledge_project_bindings" in existing:
-                info = db.execute("PRAGMA table_info(knowledge_project_bindings)").fetchall()
-                if not _BINDING_COLUMNS.issubset({row["name"] for row in info}):
-                    raise RuntimeError("incompatible knowledge_project_bindings schema; refusing silent reuse")
-            else:
-                db.execute("""
+            existing = {row["name"] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()}
+            definitions = {
+                "knowledge_project_bindings": ("""
                     CREATE TABLE knowledge_project_bindings (
                         record_type TEXT NOT NULL CHECK(record_type IN ('intent','proposal','decision','verified_fact')),
                         record_id TEXT NOT NULL,
@@ -96,13 +126,8 @@ class ProjectScopedMemorySearch:
                         bound_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                         PRIMARY KEY(record_type, record_id)
                     )
-                """)
-            if "knowledge_search_terms" in existing:
-                info = db.execute("PRAGMA table_info(knowledge_search_terms)").fetchall()
-                if not _TERM_COLUMNS.issubset({row["name"] for row in info}):
-                    raise RuntimeError("incompatible knowledge_search_terms schema; refusing silent reuse")
-            else:
-                db.execute("""
+                """, _BINDING_COLUMNS),
+                "knowledge_search_terms": ("""
                     CREATE TABLE knowledge_search_terms (
                         project_id TEXT NOT NULL,
                         record_type TEXT NOT NULL CHECK(record_type IN ('intent','proposal','decision','verified_fact')),
@@ -110,7 +135,17 @@ class ProjectScopedMemorySearch:
                         token TEXT NOT NULL,
                         PRIMARY KEY(project_id, record_type, record_id, token)
                     )
-                """)
+                """, _TERM_COLUMNS),
+            }
+            for table, (ddl, required) in definitions.items():
+                if table not in existing:
+                    db.execute(ddl)
+                else:
+                    columns = {row["name"] for row in db.execute(
+                        "PRAGMA table_info(" + table + ")"
+                    ).fetchall()}
+                    if not required.issubset(columns):
+                        raise RuntimeError(f"incompatible {table} schema; refusing silent reuse")
             self._validate_existing_schema(db)
             db.execute("""
                 CREATE INDEX IF NOT EXISTS ix_knowledge_project_bindings_project
@@ -122,44 +157,69 @@ class ProjectScopedMemorySearch:
             """)
 
     def bind_record(self, record_type: str, record_id: str, project_id: str) -> None:
-        """Explicitly associate one existing record; repeated same-project bind refreshes its index."""
+        self.bind_records([(record_type, record_id)], project_id)
+
+    def bind_records(self, records: Iterable[tuple[str, str]], project_id: str) -> None:
+        """Atomically bind existing typed records to one explicit project."""
         if self.read_only:
             raise RuntimeError("read-only search instance cannot bind records")
-        if record_type not in _RECORDS:
-            raise ValueError("unsupported knowledge record type")
-        if type(record_id) is not str or not record_id.strip() or len(record_id) > 200:
-            raise ValueError("record_id must be a bounded non-empty string")
         project = canonical_project_id(project_id)
-        table, id_column, text_columns = _RECORDS[record_type]
+        requested = list(records)
+        if not requested:
+            return
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT " + ", ".join(text_columns) + " FROM " + table + " WHERE " + id_column + "=?",
-                (record_id,),
-            ).fetchone()
-            if row is None:
-                raise ValueError("knowledge record does not exist")
-            current = db.execute(
-                "SELECT project_id FROM knowledge_project_bindings WHERE record_type=? AND record_id=?",
-                (record_type, record_id),
-            ).fetchone()
-            if current is not None and current["project_id"] != project:
-                raise ValueError("project binding is immutable; explicit reviewed migration is required")
-            if current is None:
+            self._validate_existing_schema(db)
+            prepared = []
+            for record_type, record_id in requested:
+                if record_type not in _RECORDS:
+                    raise ValueError("unsupported knowledge record type")
+                if type(record_id) is not str or not record_id.strip() or len(record_id) > 200:
+                    raise ValueError("record_id must be a bounded non-empty string")
+                table, id_column, text_columns = _RECORDS[record_type]
+                row = db.execute(
+                    "SELECT " + ", ".join(text_columns) + " FROM " + table + " WHERE " + id_column + "=?",
+                    (record_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("knowledge record does not exist")
+                current = db.execute(
+                    "SELECT project_id FROM knowledge_project_bindings WHERE record_type=? AND record_id=?",
+                    (record_type, record_id),
+                ).fetchone()
+                if current is not None and current["project_id"] != project:
+                    raise ValueError("project binding is immutable; explicit reviewed migration is required")
+                text = " ".join(str(row[column] or "") for column in text_columns)
+                tokens = sorted({token.casefold() for token in _TOKEN.findall(text)})
+                prepared.append((record_type, record_id, tokens))
+            for record_type, record_id, tokens in prepared:
                 db.execute(
-                    "INSERT INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
+                    "INSERT OR IGNORE INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
                     (record_type, record_id, project),
                 )
-            db.execute(
-                "DELETE FROM knowledge_search_terms WHERE project_id=? AND record_type=? AND record_id=?",
-                (project, record_type, record_id),
-            )
-            text = " ".join(str(row[column] or "") for column in text_columns)
-            tokens = {token.casefold() for token in _TOKEN.findall(text)}
-            db.executemany(
-                "INSERT INTO knowledge_search_terms(project_id,record_type,record_id,token) VALUES(?,?,?,?)",
-                [(project, record_type, record_id, token) for token in sorted(tokens)],
-            )
+                db.execute(
+                    "DELETE FROM knowledge_search_terms WHERE project_id=? AND record_type=? AND record_id=?",
+                    (project, record_type, record_id),
+                )
+                db.executemany(
+                    "INSERT INTO knowledge_search_terms(project_id,record_type,record_id,token) VALUES(?,?,?,?)",
+                    [(project, record_type, record_id, token) for token in tokens],
+                )
+
+    @staticmethod
+    def store_has_knowledge(database_path: str | Path) -> bool:
+        path = Path(database_path)
+        if not path.is_file():
+            return False
+        try:
+            uri = path.resolve().as_uri() + "?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=5) as db:
+                names = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+            return bool(names.intersection({table for table, _, _ in _RECORDS.values()}))
+        except sqlite3.Error:
+            return False
 
     def search(self, *, project_id: str, query: str, limit: int = 20) -> dict[str, Any]:
         project = canonical_project_id(project_id)
@@ -176,7 +236,7 @@ class ProjectScopedMemorySearch:
         with self._connect() as db:
             try:
                 self._validate_existing_schema(db)
-            except sqlite3.OperationalError:
+            except LookupError:
                 return {"items": [], "count": 0, "project_id": project, "query": query, "limit": limit,
                         "status": "index_unavailable", "source": "local_project_knowledge"}
             candidates = db.execute(
@@ -206,9 +266,7 @@ class ProjectScopedMemorySearch:
                 row_data.pop("statement", None)
                 row_data.pop("subject", None)
                 results.append({
-                    **row_data,
-                    "record_type": record_type,
-                    "record_id": record_id,
+                    **row_data, "record_type": record_type, "record_id": record_id,
                     "project_id": project,
                     "text": " ".join(str(row[column] or "") for column in text_columns),
                     "matched_terms": matched,
