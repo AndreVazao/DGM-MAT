@@ -103,8 +103,18 @@ def record_completed_readonly_mission(
         ):
             return False
     elif handler in {"system_summary", "engines_inventory", "ollama_status", "claude_status"}:
-        command_ids = {"system_summary": "system.summary", "engines_inventory": "engines.inventory", "ollama_status": "ollama.status", "claude_status": "claude.status"}
-        if result.get("command_id") != command_ids[handler] or result.get("risk") != "READ" or result.get("returncode") != 0 or result.get("elevated") is not False:
+        command_ids = {
+            "system_summary": "system.summary",
+            "engines_inventory": "engines.inventory",
+            "ollama_status": "ollama.status",
+            "claude_status": "claude.status",
+        }
+        if (
+            result.get("command_id") != command_ids[handler]
+            or result.get("risk") != "READ"
+            or result.get("returncode") != 0
+            or result.get("elevated") is not False
+        ):
             return False
     elif handler in {"conversation_search", "local_research"} and result.get("external_calls", 0) != 0:
         return False
