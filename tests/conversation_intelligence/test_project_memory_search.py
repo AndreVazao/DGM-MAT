@@ -85,3 +85,16 @@ def test_additive_project_binding_migration_preserves_legacy_rows_fail_closed(tm
         assert connection.execute("SELECT statement FROM user_intents WHERE intent_id='legacy'").fetchone()[0] == "legacy content"
         columns = {row[1] for row in connection.execute("PRAGMA table_info(knowledge_project_bindings)")}
         assert {"record_type", "record_id", "project_id"}.issubset(columns)
+
+
+def test_unicode_portuguese_terms_and_explicit_reindex_after_record_update(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="pt", statement="memória pesquisável com decisão explícita"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "pt", "AndreVazao/DGM-MAT")
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="memória pesquisável")["count"] == 1
+    store.save_intent(UserIntent(intent_id="pt", statement="memória pesquisável com evidência atualizada"))
+    index.bind_record("intent", "pt", "AndreVazao/DGM-MAT")
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="decisão explícita")["count"] == 0
+    assert index.search(project_id="AndreVazao/DGM-MAT", query="evidência atualizada")["count"] == 1
