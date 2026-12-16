@@ -145,6 +145,10 @@ class ProjectScopedMemorySearch:
                 row_data = dict(row)
                 haystack = " ".join(str(row_data[column] or "") for column in text_columns).casefold()
                 matched = [token for token in tokens if token in haystack]
+                if not matched:
+                    # Stale index entry: record text changed after binding and
+                    # was not reindexed. Never return it under the old terms.
+                    continue
                 record_id = row_data.pop(id_column)
                 for key in ("supersedes_json", "evidence_json", "schema_version", "created_at", "updated_at"):
                     row_data.pop(key, None)

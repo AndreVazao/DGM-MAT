@@ -82,7 +82,7 @@ def test_additive_project_binding_migration_preserves_legacy_rows_fail_closed(tm
     index = ProjectScopedMemorySearch(db)
     assert index.search(project_id="Project/One", query="legacy content")["count"] == 0
     with sqlite3.connect(db) as connection:
-        assert connection.execute("SELECT statement FROM user_intents WHERE intent_id='legacy'").fetchone()[0] == "legacy content"
+        assert connection.execute("SELECT statement FROM user_intents WHERE intent_id='legacy'").fetchone()[0] == "legacy content must remain preserved"
         columns = {row[1] for row in connection.execute("PRAGMA table_info(knowledge_project_bindings)")}
         assert {"record_type", "record_id", "project_id"}.issubset(columns)
 
@@ -98,3 +98,17 @@ def test_unicode_portuguese_terms_and_explicit_reindex_after_record_update(tmp_p
     index.bind_record("intent", "pt", "AndreVazao/DGM-MAT")
     assert index.search(project_id="AndreVazao/DGM-MAT", query="decisão explícita")["count"] == 0
     assert index.search(project_id="AndreVazao/DGM-MAT", query="evidência atualizada")["count"] == 1
+
+
+def test_stale_index_entry_never_returns_updated_record_under_old_terms(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="i", statement="zebra original wording"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "i", "Project/One")
+    # Record updated without explicit reindexing: old terms must not
+    # surface the new text as a match.
+    store.save_intent(UserIntent(intent_id="i", statement="giraffe replaced wording"))
+    result = index.search(project_id="Project/One", query="zebra original")
+    assert result["count"] == 0
+    assert result["status"] == "no_results"
