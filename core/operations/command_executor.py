@@ -82,6 +82,62 @@ class CommandExecutor:
             ],
         }
 
+    def readiness(self, command_id: str) -> dict[str, Any]:
+        """Check command and execution-root availability without running diagnostics."""
+        spec = next((item for item in CATALOG if item.command_id == command_id), None)
+        if spec is None:
+            return {
+                "status": "WAITING_FOR_CAPABILITY",
+                "reason_code": "COMMAND_NOT_REGISTERED",
+                "reason": "The requested diagnostic is not in the approved command catalog.",
+            }
+
+        executable_names = {
+            "system.summary": ("powershell", "pwsh"),
+            "engines.inventory": ("powershell", "pwsh"),
+            "ollama.status": ("ollama",),
+            "claude.status": ("claude",),
+        }
+        candidates = executable_names.get(command_id)
+        if candidates is None:
+            return {
+                "status": "WAITING_FOR_CAPABILITY",
+                "reason_code": "COMMAND_READINESS_UNSUPPORTED",
+                "reason": f"No non-executing readiness probe is defined for {command_id}.",
+            }
+
+        executable = None
+        for name in candidates:
+            executable = self.which(name)
+            if executable:
+                break
+        if not executable:
+            display_names = {"powershell": "PowerShell", "pwsh": "pwsh"}
+            display = " or ".join(display_names.get(name, name) for name in candidates)
+            return {
+                "status": "WAITING_FOR_CAPABILITY",
+                "reason_code": "COMMAND_UNAVAILABLE",
+                "reason": f"Required executable is unavailable: {display}.",
+                "command_id": command_id,
+            }
+
+        try:
+            self._safe_cwd()
+        except (CommandDenied, OSError, RuntimeError) as exc:
+            return {
+                "status": "WAITING_FOR_CAPABILITY",
+                "reason_code": "ALLOWED_ROOT_UNAVAILABLE",
+                "reason": str(exc) or "No configured allowed root exists.",
+                "command_id": command_id,
+            }
+
+        return {
+            "status": "READY",
+            "command_id": command_id,
+            "executable": Path(executable).name,
+            "allowed_root_available": True,
+        }
+
     def execute(self, command_id: str, *, target_path: str | None = None) -> dict[str, Any]:
         started = time.monotonic()
         spec = next((item for item in CATALOG if item.command_id == command_id), None)
