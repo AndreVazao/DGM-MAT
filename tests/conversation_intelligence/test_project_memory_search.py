@@ -220,3 +220,17 @@ def test_search_requires_matching_binding_even_if_index_has_cross_project_row(tm
         project_id="Project/One", query="private"
     )
     assert result["count"] == 0
+
+
+def test_read_only_wal_store_without_existing_shm_is_skipped_without_mutation(tmp_path):
+    db = tmp_path / "wal-knowledge.sqlite3"
+    ConversationKnowledgeStore(db)
+    wal = db.with_name(db.name + "-wal")
+    shm = db.with_name(db.name + "-shm")
+    wal.write_bytes(b"existing wal marker")
+    assert not shm.exists()
+    assert ProjectScopedMemorySearch.store_has_knowledge(db) is False
+    assert not shm.exists()
+    with pytest.raises(sqlite3.OperationalError, match="shared-memory"):
+        ProjectScopedMemorySearch(db, read_only=True)._connect()
+    assert not shm.exists()
