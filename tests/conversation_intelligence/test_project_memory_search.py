@@ -159,7 +159,7 @@ def test_production_mission_api_passes_explicit_project_id(monkeypatch):
     captured = {}
     def fake_create_mission(goal, description, repository_page=None, project_id=None):
         captured["project_id"] = project_id
-        return SimpleNamespace(status=SimpleNamespace(value="CREATED"), metadata={})
+        return SimpleNamespace(mission_id="mission_test1234", status=SimpleNamespace(value="CREATED"), metadata={})
     monkeypatch.setattr(runtime_api.mission_engine, "create_mission", fake_create_mission)
     result = runtime_api.create_mission(runtime_api.MissionCreate(
         goal="summarize architecture", project_id="AndreVazao/DGM-MAT"
