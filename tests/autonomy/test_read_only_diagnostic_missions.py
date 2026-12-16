@@ -172,7 +172,7 @@ def test_diagnostic_readiness_checks_command_without_running_it(tmp_path):
 
     assert readiness["status"] == "READY"
     assert readiness["allowed_root_available"] is True
-    assert readiness["executable"] == "pwsh"
+    assert readiness["executable"] == "powershell"
     assert calls == []
 
 
