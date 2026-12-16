@@ -240,10 +240,13 @@ class ProjectScopedMemorySearch:
                 return {"items": [], "count": 0, "project_id": project, "query": query, "limit": limit,
                         "status": "index_unavailable", "source": "local_project_knowledge"}
             candidates = db.execute(
-                "SELECT record_type, record_id, COUNT(DISTINCT token) AS matched_count "
-                "FROM knowledge_search_terms WHERE project_id=? AND token IN (" + placeholders + ") "
-                "GROUP BY record_type, record_id "
-                "ORDER BY matched_count DESC, record_type, record_id LIMIT ?",
+                "SELECT t.record_type, t.record_id, COUNT(DISTINCT t.token) AS matched_count "
+                "FROM knowledge_search_terms AS t "
+                "JOIN knowledge_project_bindings AS b "
+                "ON b.record_type=t.record_type AND b.record_id=t.record_id AND b.project_id=t.project_id "
+                "WHERE t.project_id=? AND t.token IN (" + placeholders + ") "
+                "GROUP BY t.record_type, t.record_id "
+                "ORDER BY matched_count DESC, t.record_type, t.record_id LIMIT ?",
                 (project, *tokens, min(limit * 20, 1000)),
             ).fetchall()
             for candidate in candidates:
