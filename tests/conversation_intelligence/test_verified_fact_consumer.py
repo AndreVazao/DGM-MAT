@@ -29,8 +29,12 @@ def test_completed_readonly_mission_records_one_idempotent_fact(tmp_path):
     assert len(facts) == 1
     assert facts[0]["subject"] == "mission:mission_1234abcd"
     assert facts[0]["source_ref"] == "mission:mission_1234abcd"
-    assert any("#probe:checkpoint-sha256:" in item for item in facts[0]["evidence"])
+    assert any("#probe:receipt-sha256:" in item for item in facts[0]["evidence"])
     assert facts[0]["verified_by"] == "dgm-mat.runtime.mission-engine"
+    payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+    payload["metadata"]["result"]["output"] = "untrusted conversation or model text"
+    checkpoint.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    assert record_completed_readonly_mission(checkpoint, knowledge_database=knowledge) is False
 
 
 def test_organization_trio_requires_its_durable_readonly_receipt(tmp_path):
