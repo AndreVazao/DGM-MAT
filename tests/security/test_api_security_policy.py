@@ -155,6 +155,8 @@ def test_repository_learning_and_mission_page_scopes_are_bounded():
     assert learning_start is not None and learning_start.scope is SecurityScope.OPERATOR
     assert learning_stop is not None and learning_stop.scope is SecurityScope.OPERATOR
     assert mission_page is not None and mission_page.scope is SecurityScope.LOCAL_CLIENT
+    verified_facts = classify_route("/runtime/verified-facts", ("GET",))
+    assert verified_facts is not None and verified_facts.scope is SecurityScope.LOCAL_CLIENT
 
 
 def test_auto_help_status_is_local_client_and_controls_are_operator_only():

@@ -726,16 +726,28 @@ class ConversationKnowledgeStore:
             row = db.execute("SELECT * FROM verified_facts WHERE fact_id=?", (fact_id,)).fetchone()
         return self._row(row)
 
-    def list_verified_facts(self, scope: str | None = None, limit: int = 100) -> list[dict]:
+    def list_verified_facts(
+        self, scope: str | None = None, limit: int = 100, subject: str | None = None
+    ) -> list[dict]:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("verified-fact limit must be an integer between 1 and 500")
+        if subject is not None and (type(subject) is not str or not subject.strip()):
+            raise ValueError("verified-fact subject filter must be a non-empty string")
         query = "SELECT * FROM verified_facts"
+        clauses: list[str] = []
         params: tuple = ()
         if scope is not None:
             if scope not in {"repository", "ci", "test", "runtime"}:
                 raise ValueError("unsupported verified-fact scope")
-            query += " WHERE scope=?"
-            params = (scope,)
+            clauses.append("scope=?")
+            params = (*params, scope)
+        if subject is not None:
+            # Filter before LIMIT so an older matching fact is not hidden
+            # behind newer unrelated facts. Subjects are ASCII identifiers.
+            clauses.append("instr(lower(subject), lower(?)) > 0")
+            params = (*params, subject)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY observed_at DESC, fact_id LIMIT ?"
         params = (*params, limit)
         with self._connect() as db:

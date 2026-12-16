@@ -585,6 +585,24 @@ def enqueue_mission_browser_task(mission_id: str, payload: MissionBrowserTaskCre
     }
 
 
+@router.get("/verified-facts")
+def list_verified_facts(
+    scope: Optional[Literal["repository", "ci", "test", "runtime"]] = None,
+    subject: Optional[str] = Query(default=None, max_length=160),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    """List bounded verified facts only; this endpoint never creates facts."""
+    from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+    from core.conversation_intelligence.verified_fact_consumer import verified_fact_database_path
+
+    database = verified_fact_database_path()
+    if not database.is_file():
+        return {"items": [], "count": 0, "scope": scope, "subject": subject, "limit": limit, "source": "verified_reality_ledger"}
+    items = ConversationKnowledgeStore(database).list_verified_facts(
+        scope=scope, limit=limit, subject=subject or None
+    )
+    return {"items": items, "count": len(items), "scope": scope, "subject": subject, "limit": limit, "source": "verified_reality_ledger"}
+
 @router.get("/missions")
 def list_missions():
     """Return mission status from durable checkpoints, not a potentially stale process cache."""
