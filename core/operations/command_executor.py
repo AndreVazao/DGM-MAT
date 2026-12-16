@@ -135,7 +135,6 @@ class CommandExecutor:
             "command_id": command_id,
             "executable": Path(executable).name,
             "allowed_root_available": True,
-            "allowed_root": str(root),
         }
 
     def execute(self, command_id: str, *, target_path: str | None = None) -> dict[str, Any]:
