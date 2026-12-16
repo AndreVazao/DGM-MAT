@@ -51,6 +51,14 @@ class MissionCreate(BaseModel):
             raise ValueError("goal must contain non-whitespace characters")
         return normalized
 
+    @field_validator("project_id")
+    @classmethod
+    def validate_project_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        return canonical_project_id(value)
+
 class ProjectMemoryBindRequest(BaseModel):
     store: Literal["cognition", "dgm_hub", "vault_chrome_knowledge"]
     record_type: Literal["intent", "proposal", "decision", "verified_fact"]
