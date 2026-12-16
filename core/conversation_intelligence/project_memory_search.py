@@ -82,6 +82,12 @@ class ProjectScopedMemorySearch:
         if self.read_only:
             if not self.database_path.is_file():
                 raise FileNotFoundError(self.database_path)
+            wal_path = Path(str(self.database_path) + "-wal")
+            shm_path = Path(str(self.database_path) + "-shm")
+            if wal_path.exists() and not shm_path.exists():
+                raise sqlite3.OperationalError(
+                    "read-only WAL store has no existing shared-memory file; refusing a potentially mutating open"
+                )
             uri = self.database_path.resolve().as_uri() + "?mode=ro"
             db = sqlite3.connect(uri, uri=True, timeout=10)
         else:
@@ -212,6 +218,8 @@ class ProjectScopedMemorySearch:
         if not path.is_file():
             return False
         try:
+            if Path(str(path) + "-wal").exists() and not Path(str(path) + "-shm").exists():
+                return False
             uri = path.resolve().as_uri() + "?mode=ro"
             with sqlite3.connect(uri, uri=True, timeout=5) as db:
                 names = {row[0] for row in db.execute(
