@@ -204,11 +204,28 @@ class ConversationKnowledgeStore:
             for row in rows
         ]
 
-    def save_intent(self, intent: UserIntent) -> None:
+    def _prepare_project_binding(self, project_id: str | None):
+        if project_id is None:
+            return None
+        from .project_memory_search import ProjectScopedMemorySearch, canonical_project_id
+        project = canonical_project_id(project_id)
+        # Initialize/validate the additive index before the record transaction begins.
+        ProjectScopedMemorySearch(self.database_path)
+        return project
+
+    @staticmethod
+    def _bind_project_in_transaction(db: sqlite3.Connection, record_type: str, record_id: str, project_id: str | None) -> None:
+        if project_id is None:
+            return
+        from .project_memory_search import ProjectScopedMemorySearch
+        ProjectScopedMemorySearch.bind_record_in_transaction(db, record_type, record_id, project_id)
+
+    def save_intent(self, intent: UserIntent, *, project_id: str | None = None) -> None:
         if not intent.intent_id.strip() or not intent.statement.strip():
             raise ValueError("intent_id and statement are required")
         if not 0 <= intent.confidence <= 1:
             raise ValueError("confidence must be between 0 and 1")
+        project_id = self._prepare_project_binding(project_id)
         now = self._now()
         with self._connect() as db:
             existing = db.execute("SELECT * FROM user_intents WHERE intent_id=?", (intent.intent_id,)).fetchone()
@@ -223,6 +240,7 @@ class ConversationKnowledgeStore:
                 and existing["confidence"] == intent.confidence
                 and bool(existing["reviewed_by_user"]) == intent.reviewed_by_user
             ):
+                self._bind_project_in_transaction(db, "intent", intent.intent_id, project_id)
                 return
             if existing and existing["reviewed_by_user"]:
                 raise ValueError("Reviewed intent is immutable without an explicit reviewed migration")
@@ -252,6 +270,7 @@ class ConversationKnowledgeStore:
                 "supersedes": intent.supersedes, "evidence": intent.evidence,
                 "confidence": intent.confidence, "reviewed_by_user": intent.reviewed_by_user,
             })
+            self._bind_project_in_transaction(db, "intent", intent.intent_id, project_id)
 
     def get_intent(self, intent_id: str) -> dict | None:
         with self._connect() as db:
@@ -268,9 +287,10 @@ class ConversationKnowledgeStore:
         with self._connect() as db:
             return [self._row(row) for row in db.execute(query, params).fetchall()]
 
-    def save_proposal(self, proposal: AIProposal) -> None:
+    def save_proposal(self, proposal: AIProposal, *, project_id: str | None = None) -> None:
         if not proposal.proposal_id.strip() or not proposal.statement.strip() or not proposal.source_conversation_id.strip():
             raise ValueError("proposal id, statement and source conversation are required")
+        project_id = self._prepare_project_binding(project_id)
         now = self._now()
         accepted = None if proposal.accepted is None else int(proposal.accepted)
         with self._connect() as db:
@@ -282,6 +302,7 @@ class ConversationKnowledgeStore:
                 and existing["accepted"] == accepted
                 and existing["decision_id"] == proposal.decision_id
             ):
+                self._bind_project_in_transaction(db, "proposal", proposal.proposal_id, project_id)
                 return
             if existing and existing["accepted"] is not None:
                 # Once a user has accepted/rejected a proposal, preserve the full
@@ -311,6 +332,7 @@ class ConversationKnowledgeStore:
                 "source_message_id": proposal.source_message_id, "accepted": proposal.accepted,
                 "decision_id": proposal.decision_id,
             })
+            self._bind_project_in_transaction(db, "proposal", proposal.proposal_id, project_id)
 
     def list_proposals(self, accepted: bool | None = None) -> list[dict]:
         query = "SELECT * FROM ai_proposals"
@@ -373,8 +395,9 @@ class ConversationKnowledgeStore:
         *,
         accepted_proposal_ids: list[str] | None = None,
         rejected_proposal_ids: list[str] | None = None,
+        project_id: str | None = None,
     ) -> None:
-        """Atomically save a decision and review the proposals it explicitly accepts/rejects."""
+        """Atomically save a decision, review proposals, and bind all records when scoped."""
         if not decision.decision_id.strip() or not decision.statement.strip():
             raise ValueError("decision_id and statement are required")
         accepted_ids = list(dict.fromkeys(accepted_proposal_ids or []))
@@ -387,6 +410,7 @@ class ConversationKnowledgeStore:
             decision.status != "confirmed" or not decision.confirmed_by_user
         ):
             raise ValueError("proposal review requires an explicitly user-confirmed decision")
+        project_id = self._prepare_project_binding(project_id)
         now = self._now()
         with self._connect() as db:
             reviewed = [(proposal_id, True) for proposal_id in accepted_ids]
@@ -461,6 +485,9 @@ class ConversationKnowledgeStore:
                     "decision_id": decision.decision_id,
                     "source_conversation_id": decision.source_conversation_id,
                 })
+            self._bind_project_in_transaction(db, "decision", decision.decision_id, project_id)
+            for proposal_id, _accepted in reviewed:
+                self._bind_project_in_transaction(db, "proposal", proposal_id, project_id)
 
     def supersede_confirmed_decision(
         self,
@@ -654,7 +681,7 @@ class ConversationKnowledgeStore:
             raise ValueError("unsupported verified-fact source type")
         return source_sha
 
-    def save_verified_fact(self, fact: VerifiedFact) -> None:
+    def save_verified_fact(self, fact: VerifiedFact, *, project_id: str | None = None) -> None:
         """Validate internal evidence links; this is not external attestation.
 
         Only a trusted operator or trusted evidence adapter may call this method.
@@ -689,6 +716,7 @@ class ConversationKnowledgeStore:
                    "source_type": fact.source_type, "source_ref": fact.source_ref, "source_sha": source_sha,
                    "observed_at": observed_at_utc, "verified_at": verified_at_utc, "verified_by": fact.verified_by,
                    "evidence": fact.evidence, "supersedes": fact.supersedes, "confidence": fact.confidence}
+        project_id = self._prepare_project_binding(project_id)
         now = self._now()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -700,6 +728,7 @@ class ConversationKnowledgeStore:
                 saved.pop("created_at", None)
                 saved.pop("schema_version", None)
                 if saved == payload:
+                    self._bind_project_in_transaction(db, "verified_fact", fact.fact_id, project_id)
                     return
                 raise ValueError("Verified facts are immutable; record a new fact_id for a new observation")
             for previous_id in fact.supersedes:
@@ -720,6 +749,7 @@ class ConversationKnowledgeStore:
                   fact.confidence, now, self.SCHEMA_VERSION))
             db.execute("INSERT INTO verified_fact_history (fact_id, event_type, payload_json, created_at) VALUES (?, 'recorded', ?, ?)",
                        (fact.fact_id, self._json(payload), now))
+            self._bind_project_in_transaction(db, "verified_fact", fact.fact_id, project_id)
 
     def get_verified_fact(self, fact_id: str) -> dict | None:
         with self._connect() as db:
