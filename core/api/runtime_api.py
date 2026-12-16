@@ -639,7 +639,11 @@ def search_project_memory(
         statuses = []
         checked = 0
         stores_included = []
+        stores_unavailable = []
         for store_name, database in project_memory_store_paths():
+            if ProjectScopedMemorySearch.store_requires_existing_shm(database):
+                stores_unavailable.append(store_name)
+                continue
             if not ProjectScopedMemorySearch.store_has_knowledge(database):
                 continue
             checked += 1
@@ -657,6 +661,8 @@ def search_project_memory(
         items = combined[:limit]
         if items:
             status = "ok"
+        elif checked == 0 and stores_unavailable:
+            status = "store_unavailable"
         elif checked == 0:
             status = "empty_store"
         elif "empty_query" in statuses:
@@ -668,6 +674,7 @@ def search_project_memory(
         return {"items": items, "count": len(items), "project_id": project_id, "query": q,
                 "limit": limit, "status": status, "source": "local_project_knowledge",
                 "stores_checked": checked, "stores_included": stores_included,
+                "stores_unavailable": stores_unavailable,
                 "stores_excluded": ["raw Vault/Chrome archive files", "RecoveryLedger conversation bodies",
                                     "legacy MemoryEngine domain JSON"]}
     except ValueError as exc:

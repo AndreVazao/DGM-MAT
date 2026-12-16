@@ -213,13 +213,16 @@ class ProjectScopedMemorySearch:
                 )
 
     @staticmethod
+    def store_requires_existing_shm(database_path: str | Path) -> bool:
+        path = Path(database_path)
+        return Path(str(path) + "-wal").exists() and not Path(str(path) + "-shm").exists()
+
+    @staticmethod
     def store_has_knowledge(database_path: str | Path) -> bool:
         path = Path(database_path)
-        if not path.is_file():
+        if not path.is_file() or ProjectScopedMemorySearch.store_requires_existing_shm(path):
             return False
         try:
-            if Path(str(path) + "-wal").exists() and not Path(str(path) + "-shm").exists():
-                return False
             uri = path.resolve().as_uri() + "?mode=ro"
             with sqlite3.connect(uri, uri=True, timeout=5) as db:
                 names = {row[0] for row in db.execute(
