@@ -27,7 +27,7 @@ Each database has its own project-binding and token-index tables. Results retain
 
 ## Migration and safety
 
-Only two additive tables are created: knowledge_project_bindings and knowledge_search_terms. Existing records remain unbound and invisible. Binding is immutable across projects and uses BEGIN IMMEDIATE to serialize first binds and index refreshes. Incompatible existing table schemas fail closed. Query-time access uses SQLite mode=ro and never creates files, directories, tables or indexes. Missing indexes are reported as index_unavailable until a write-side producer or explicit operator binding initializes them.
+Only two additive tables are created: knowledge_project_bindings and knowledge_search_terms. Existing records remain unbound and invisible. Binding is immutable across projects and uses BEGIN IMMEDIATE to serialize first binds and index refreshes. Incompatible existing table schemas fail closed. Query-time access uses SQLite mode=ro and never creates files, directories, tables or indexes. Missing indexes are reported as index_unavailable until a write-side producer or explicit operator binding initializes them. Producer writes that create or update an intent, proposal, decision, or verified fact and assign its project now share one SQLite transaction; an index/schema/binding failure rolls back the knowledge write. Browser capture preflights every deterministic intent/proposal binding before the intelligence pipeline writes any scoped records, and returns HTTP 503 rather than success if scoped indexing cannot complete; the already-verified immutable raw archive remains available for retry. DGM-HUB decision plus accepted/rejected proposal updates and their bindings are one transaction. Invalid verified-fact project IDs are rejected before the fact is persisted.
 
 Search is bounded to 200 query characters, 12 distinct terms, 50 returned records and 1,000 candidate records per store. Single-character Unicode tokens are supported. Result ordering is deterministic.
 
@@ -35,3 +35,8 @@ Search is bounded to 200 query characters, 12 distinct terms, 50 returned record
 ## Operator binding API
 
 POST /runtime/memory/bind is classified as OPERATOR and accepts exactly one existing record type, record ID, store key and explicit project ID. It never searches for a project or derives one from conversation context. A binding cannot be reassigned to another project through this endpoint.
+
+
+## Stale index terms after record updates
+
+The token index is a derived snapshot of the record text at the last successful explicit bind/re-bind. If a record's text changes without an explicit re-bind, search validates candidate terms against the current record text: old terms cannot return the changed record as a false match, but new terms are not discoverable until an explicit same-project re-bind refreshes the token index. Re-binding to the same project is idempotent and refreshes terms; changing the project remains forbidden. This deliberately prefers honest under-discovery over silently assigning or exposing stale content.
