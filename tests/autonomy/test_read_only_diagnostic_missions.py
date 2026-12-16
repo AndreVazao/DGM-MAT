@@ -64,6 +64,10 @@ def _make_test_engine(tmp_path, monkeypatch):
 
 def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_path, monkeypatch):
     engine = _make_test_engine(tmp_path, monkeypatch)
+    from core.conversation_intelligence import verified_fact_consumer
+    from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+    knowledge_path = tmp_path / "verified-facts.sqlite3"
+    monkeypatch.setattr(verified_fact_consumer, "verified_fact_database_path", lambda: knowledge_path)
 
     calls = []
 
@@ -100,6 +104,9 @@ def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_p
     assert result["elevated"] is False
     assert "TEST-PC" in result["output"]
     assert mission.metadata["result"]["command_id"] == "system.summary"
+    facts = ConversationKnowledgeStore(knowledge_path).list_verified_facts(scope="runtime")
+    assert len(facts) == 1
+    assert facts[0]["subject"] == f"mission:{mission.mission_id}"
 
 
 
