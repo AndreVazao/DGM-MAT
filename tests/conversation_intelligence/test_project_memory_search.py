@@ -203,3 +203,20 @@ def test_sql_injection_shaped_query_remains_data_and_cannot_escape_project_filte
     result = index.search(project_id="Project/Two", query="' OR 1=1 --")
     assert result["count"] == 0
     assert result["status"] == "no_results"
+
+
+def test_search_requires_matching_binding_even_if_index_has_cross_project_row(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="bound-b", statement="private indexed text"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "bound-b", "Project/Two")
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO knowledge_search_terms(project_id,record_type,record_id,token) VALUES(?,?,?,?)",
+            ("project/one", "intent", "bound-b", "private"),
+        )
+    result = ProjectScopedMemorySearch(db, read_only=True).search(
+        project_id="Project/One", query="private"
+    )
+    assert result["count"] == 0
