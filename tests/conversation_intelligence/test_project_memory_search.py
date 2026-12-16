@@ -112,3 +112,57 @@ def test_stale_index_entry_never_returns_updated_record_under_old_terms(tmp_path
     result = index.search(project_id="Project/One", query="zebra original")
     assert result["count"] == 0
     assert result["status"] == "no_results"
+
+
+def test_read_only_search_does_not_create_index_tables_or_directories(tmp_path):
+    db = tmp_path / "existing.sqlite3"
+    ConversationKnowledgeStore(db)
+    with sqlite3.connect(db) as connection:
+        before = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+    result = ProjectScopedMemorySearch(db, read_only=True).search(
+        project_id="Project/One", query="anything"
+    )
+    with sqlite3.connect(db) as connection:
+        after = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+    assert result["status"] == "index_unavailable"
+    assert before == after
+
+
+def test_single_character_tokens_and_case_insensitive_project_identity(tmp_path):
+    db = tmp_path / "knowledge.sqlite3"
+    store = ConversationKnowledgeStore(db)
+    store.save_intent(UserIntent(intent_id="one", statement="A x 7"))
+    index = ProjectScopedMemorySearch(db)
+    index.bind_record("intent", "one", "AndreVazao/DGM-MAT")
+    result = index.search(project_id="andrevazao/dgm-mat", query="x")
+    assert result["count"] == 1
+    assert result["items"][0]["record_id"] == "one"
+
+
+def test_binding_table_schema_collision_fails_closed(tmp_path):
+    db = tmp_path / "collision.sqlite3"
+    ConversationKnowledgeStore(db)
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE knowledge_project_bindings (wrong TEXT)")
+    with pytest.raises(RuntimeError, match="incompatible"):
+        ProjectScopedMemorySearch(db)
+
+
+def test_production_mission_api_passes_explicit_project_id(monkeypatch):
+    from types import SimpleNamespace
+    from core.api import runtime_api
+
+    captured = {}
+    def fake_create_mission(goal, description, repository_page=None, project_id=None):
+        captured["project_id"] = project_id
+        return SimpleNamespace(status=SimpleNamespace(value="CREATED"), metadata={})
+    monkeypatch.setattr(runtime_api.mission_engine, "create_mission", fake_create_mission)
+    result = runtime_api.create_mission(runtime_api.MissionCreate(
+        goal="summarize architecture", project_id="AndreVazao/DGM-MAT"
+    ))
+    assert result["status"] == "success"
+    assert captured["project_id"] == "AndreVazao/DGM-MAT"
