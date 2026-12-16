@@ -45,8 +45,9 @@ def record_completed_readonly_mission(
 ) -> bool:
     """Record only a completed, durable, governed read-only mission checkpoint.
 
-    This adapter is the sole runtime writer. It hashes the exact persisted checkpoint,
-    never consumes conversation/AI prose as evidence, and treats verified_by as
+    This adapter is the sole runtime writer. It hashes a bounded receipt
+    projection of the persisted checkpoint, never consumes conversation/AI
+    prose as evidence, and treats verified_by as
     attribution metadata (not authenticated identity). The underlying store validates
     provenance shape; this adapter supplies the independently persisted receipt.
     """
@@ -116,8 +117,18 @@ def record_completed_readonly_mission(
             or result.get("elevated") is not False
         ):
             return False
-    elif handler in {"conversation_search", "local_research"} and result.get("external_calls", 0) != 0:
-        return False
+    elif handler in {
+        "list_repositories",
+        "architecture_summary",
+        "repository_status",
+        "local_research",
+    }:
+        # These handlers have no typed worker/command receipt, so require the
+        # explicit read-only, no-external-call guarantees their real results
+        # carry. list_repositories does not emit them yet (its portfolio
+        # inventory may call GitHub), so it fails closed until it does.
+        if result.get("read_only") is not True or result.get("external_calls") != 0:
+            return False
 
     # Hash only the fixed receipt envelope, never free-form goal/output or any
     # conversation/model text that may also be present in the mission checkpoint.

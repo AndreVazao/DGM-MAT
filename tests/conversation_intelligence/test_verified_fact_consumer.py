@@ -6,7 +6,7 @@ from core.conversation_intelligence.verified_fact_consumer import record_complet
 
 
 def _checkpoint(path, *, status="COMPLETED", handler="architecture_summary", **result_updates):
-    result = {"handler": handler, "read_only": True, "output": "summary"}
+    result = {"handler": handler, "read_only": True, "external_calls": 0, "output": "summary"}
     result.update(result_updates)
     payload = {
         "mission_id": "mission_1234abcd",
