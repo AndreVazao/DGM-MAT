@@ -109,6 +109,7 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("GET",), "/runtime/missions", SecurityScope.LOCAL_CLIENT, "Mission details/logs."),
     RouteClassification(("GET",), "/runtime/missions/page", SecurityScope.LOCAL_CLIENT, "Bounded, paginated durable mission summaries."),
     RouteClassification(("GET",), "/runtime/verified-facts", SecurityScope.LOCAL_CLIENT, "Bounded read-only verified-fact ledger query."),
+    RouteClassification(("GET",), "/runtime/memory/search", SecurityScope.LOCAL_CLIENT, "Bounded read-only lexical search restricted to explicitly project-bound knowledge records."),
     RouteClassification(("GET",), "/runtime/missions/{mission_id}", SecurityScope.LOCAL_CLIENT, "One durable mission checkpoint and result; read-only."),
     RouteClassification(("GET",), "/runtime/office/telemetry", SecurityScope.LOCAL_CLIENT, "Content-minimized read-only mission/queue telemetry for the virtual office."),
     RouteClassification(("POST",), "/runtime/organization/tasks", SecurityScope.OPERATOR, "Issues one fixed read-only task to a host-allowlisted specialist and persists its receipt."),

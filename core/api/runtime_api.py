@@ -603,6 +603,26 @@ def list_verified_facts(
     )
     return {"items": items, "count": len(items), "scope": scope, "subject": subject, "limit": limit, "source": "verified_reality_ledger"}
 
+
+@router.get("/memory/search")
+def search_project_memory(
+    project_id: str = Query(..., min_length=2, max_length=128),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Bounded read-only lexical search; only explicitly project-bound records are visible."""
+    from core.conversation_intelligence.verified_fact_consumer import verified_fact_database_path
+    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+
+    database = verified_fact_database_path()
+    if not database.is_file():
+        return {"items": [], "count": 0, "project_id": project_id, "query": q,
+                "limit": limit, "status": "empty_store", "source": "local_project_knowledge"}
+    try:
+        return ProjectScopedMemorySearch(database).search(project_id=project_id, query=q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
 @router.get("/missions")
 def list_missions():
     """Return mission status from durable checkpoints, not a potentially stale process cache."""
