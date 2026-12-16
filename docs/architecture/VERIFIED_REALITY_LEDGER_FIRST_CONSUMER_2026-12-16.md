@@ -5,7 +5,7 @@ Status: implemented on a draft branch; independent end-to-end verification and m
 
 ## Scope
 
-The first consumer records a point-in-time runtime fact only after a governed read-only mission has completed and its atomic mission checkpoint has been persisted. It includes the three typed organization read-only task handlers when their durable worker receipt is present and matches the result envelope. Fixed host diagnostics are accepted only when their result explicitly declares `read_only=true`.
+The first consumer records a point-in-time runtime fact only after a governed read-only mission has completed and its atomic mission checkpoint has been persisted. It includes the three typed organization read-only task handlers when their durable worker receipt is present and matches the result envelope. Fixed host diagnostics are accepted only when their result binds the exact registered command ID, `risk=READ`, `returncode=0` and `elevated=false`.
 
 The consumer does not record arbitrary successful missions, browser/provider activity, conversation searches, AI responses, proposals, or free-form assistant text. It records only the operational statement that a specifically allowlisted read-only handler completed with a durable checkpoint.
 
