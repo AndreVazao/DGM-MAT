@@ -1851,6 +1851,20 @@ class MissionEngine:
         self._record_execution_observation(mission, result, MissionStatus.COMPLETED)
         self._emit_mission_result(mission, result)
         self._update_status(mission, MissionStatus.COMPLETED, {"completed_at": datetime.now().isoformat()})
+        # The checkpoint is durably COMPLETED before the trusted adapter reads it.
+        try:
+            from core.conversation_intelligence.verified_fact_consumer import record_completed_readonly_mission
+
+            recorded = record_completed_readonly_mission(
+                self.missions_path / f"{mission.mission_id}.json"
+            )
+            if recorded:
+                dgm_logger.info(f"VERIFIED_REALITY_FACT_RECORDED: {mission.mission_id}")
+        except Exception as exc:
+            # Ledger availability must never rewrite a successfully completed mission.
+            dgm_logger.warning(
+                f"VERIFIED_REALITY_FACT_NOT_RECORDED: {mission.mission_id} - {type(exc).__name__}"
+            )
         dgm_logger.info(f"MISSION_EXECUTION_FINISHED: {mission.mission_id}")
         dgm_logger.info(f"MISSION_FORCE_COMPLETE: {mission.mission_id}")
         dgm_logger.info(f"MISSION_COMPLETED: {mission.mission_id}")
