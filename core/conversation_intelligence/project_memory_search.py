@@ -164,6 +164,46 @@ class ProjectScopedMemorySearch:
                 ON knowledge_search_terms(project_id, token, record_type, record_id)
             """)
 
+    @staticmethod
+    def bind_record_in_transaction(
+        db: sqlite3.Connection, record_type: str, record_id: str, project_id: str
+    ) -> None:
+        """Bind one already-written record inside its caller's SQLite transaction."""
+        project = canonical_project_id(project_id)
+        ProjectScopedMemorySearch._validate_existing_schema(db)
+        if record_type not in _RECORDS:
+            raise ValueError("unsupported knowledge record type")
+        if type(record_id) is not str or not record_id.strip() or len(record_id) > 200:
+            raise ValueError("record_id must be a bounded non-empty string")
+        table, id_column, text_columns = _RECORDS[record_type]
+        row = db.execute(
+            "SELECT " + ", ".join(text_columns) + " FROM " + table + " WHERE " + id_column + "=?",
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("knowledge record does not exist")
+        current = db.execute(
+            "SELECT project_id FROM knowledge_project_bindings WHERE record_type=? AND record_id=?",
+            (record_type, record_id),
+        ).fetchone()
+        if current is not None and current["project_id"] != project:
+            raise ValueError("project binding is immutable; explicit reviewed migration is required")
+        tokens = sorted({token.casefold() for token in _TOKEN.findall(
+            " ".join(str(row[column] or "") for column in text_columns)
+        )})
+        db.execute(
+            "INSERT OR IGNORE INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
+            (record_type, record_id, project),
+        )
+        db.execute(
+            "DELETE FROM knowledge_search_terms WHERE project_id=? AND record_type=? AND record_id=?",
+            (project, record_type, record_id),
+        )
+        db.executemany(
+            "INSERT INTO knowledge_search_terms(project_id,record_type,record_id,token) VALUES(?,?,?,?)",
+            [(project, record_type, record_id, token) for token in tokens],
+        )
+
     def bind_record(self, record_type: str, record_id: str, project_id: str) -> None:
         self.bind_records([(record_type, record_id)], project_id)
 
@@ -178,18 +218,14 @@ class ProjectScopedMemorySearch:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._validate_existing_schema(db)
-            prepared = []
+            # Validate every record and every immutable binding before writing any binding.
             for record_type, record_id in requested:
                 if record_type not in _RECORDS:
                     raise ValueError("unsupported knowledge record type")
                 if type(record_id) is not str or not record_id.strip() or len(record_id) > 200:
                     raise ValueError("record_id must be a bounded non-empty string")
-                table, id_column, text_columns = _RECORDS[record_type]
-                row = db.execute(
-                    "SELECT " + ", ".join(text_columns) + " FROM " + table + " WHERE " + id_column + "=?",
-                    (record_id,),
-                ).fetchone()
-                if row is None:
+                table, id_column, _ = _RECORDS[record_type]
+                if db.execute("SELECT 1 FROM " + table + " WHERE " + id_column + "=?", (record_id,)).fetchone() is None:
                     raise ValueError("knowledge record does not exist")
                 current = db.execute(
                     "SELECT project_id FROM knowledge_project_bindings WHERE record_type=? AND record_id=?",
@@ -197,22 +233,8 @@ class ProjectScopedMemorySearch:
                 ).fetchone()
                 if current is not None and current["project_id"] != project:
                     raise ValueError("project binding is immutable; explicit reviewed migration is required")
-                text = " ".join(str(row[column] or "") for column in text_columns)
-                tokens = sorted({token.casefold() for token in _TOKEN.findall(text)})
-                prepared.append((record_type, record_id, tokens))
-            for record_type, record_id, tokens in prepared:
-                db.execute(
-                    "INSERT OR IGNORE INTO knowledge_project_bindings(record_type,record_id,project_id) VALUES(?,?,?)",
-                    (record_type, record_id, project),
-                )
-                db.execute(
-                    "DELETE FROM knowledge_search_terms WHERE project_id=? AND record_type=? AND record_id=?",
-                    (project, record_type, record_id),
-                )
-                db.executemany(
-                    "INSERT INTO knowledge_search_terms(project_id,record_type,record_id,token) VALUES(?,?,?,?)",
-                    [(project, record_type, record_id, token) for token in tokens],
-                )
+            for record_type, record_id in requested:
+                self.bind_record_in_transaction(db, record_type, record_id, project)
 
     @staticmethod
     def store_requires_existing_shm(database_path: str | Path) -> bool:
