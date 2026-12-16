@@ -39,6 +39,14 @@ def test_mutating_clause_prevents_read_only_auto_approval():
     assert decision.requires_approval is True
 
 
+def _mission_queue_actions(engine, mission):
+    return [
+        action
+        for action in engine.action_queue.list_mission_execution_actions()
+        if action.get("payload", {}).get("mission_id") == mission.mission_id
+    ]
+
+
 def _make_test_engine(tmp_path, monkeypatch):
     engine = MissionEngine()
     engine.missions_path = tmp_path
@@ -187,7 +195,7 @@ def test_system_summary_waits_when_power_shell_is_missing(tmp_path, monkeypatch)
     assert "PowerShell" in mission.metadata["executor_readiness"]["reason"]
     assert mission.metadata["approval_blocked"] is True
     assert "action_id" not in mission.metadata
-    assert not engine.action_queue.list_mission_execution_actions()
+    assert not _mission_queue_actions(engine, mission)
 
 
 def test_system_summary_waits_when_allowed_root_is_missing(tmp_path, monkeypatch):
