@@ -454,14 +454,11 @@ def record_hub_meeting_proposal(
     )
     try:
         knowledge = _hub_knowledge_store()
-        knowledge.save_proposal(proposal)
-        if payload.project_id:
-            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
-            ProjectScopedMemorySearch(knowledge.database_path).bind_record(
-                "proposal", proposal.proposal_id, payload.project_id
-            )
+        knowledge.save_proposal(proposal, project_id=payload.project_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Project-scoped proposal persistence is unavailable.") from exc
     return {
         "proposal_id": proposal.proposal_id,
         "source_conversation_id": conversation_id,
@@ -552,16 +549,12 @@ def record_hub_meeting_decision(
             decision,
             accepted_proposal_ids=accepted,
             rejected_proposal_ids=rejected,
+            project_id=payload.project_id,
         )
-        if payload.project_id:
-            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
-            ProjectScopedMemorySearch(knowledge.database_path).bind_records(
-                [("decision", decision.decision_id)]
-                + [("proposal", item) for item in accepted + rejected],
-                payload.project_id,
-            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Project-scoped decision persistence is unavailable.") from exc
     return {
         "decision_id": decision.decision_id,
         "statement": decision.statement,
