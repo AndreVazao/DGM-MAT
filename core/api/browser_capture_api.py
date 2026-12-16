@@ -500,6 +500,22 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
             progress_store_path=cognition / "progress.sqlite3",
             knowledge_store_path=cognition / "knowledge.sqlite3",
         )
+        if payload.project_id is not None:
+            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+            candidates = []
+            for message in normalized_record["messages"]:
+                role = str(message.get("role", "unknown")).casefold()
+                message_id = str(message.get("message_id", ""))
+                content = str(message.get("content", "")).strip()
+                if not content or not message_id:
+                    continue
+                if role == "user":
+                    candidates.append(("intent", _knowledge_id("intent", payload.provider, payload.source_id, message_id)))
+                elif role in {"assistant", "model"} and PROPOSAL_MARKERS.search(content):
+                    candidates.append(("proposal", _knowledge_id("proposal", payload.provider, payload.source_id, message_id)))
+            ProjectScopedMemorySearch(knowledge.database_path).validate_bindings_available(
+                candidates, payload.project_id
+            )
         audits = pipeline.ingest_file(normalized_destination, provider=payload.provider)
         index_summary = pipeline.summarize(audits)
         knowledge = pipeline.knowledge_store
