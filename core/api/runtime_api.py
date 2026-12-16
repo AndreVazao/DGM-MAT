@@ -39,6 +39,7 @@ obsidian_connector = connectors["obsidian"]
 class MissionCreate(BaseModel):
     goal: str = Field(min_length=1, max_length=2000)
     description: Optional[str] = ""
+    project_id: Optional[str] = Field(default=None, min_length=2, max_length=128)
     repository_offset: int = Field(default=0, ge=0, le=100000)
     repository_page_size: int = Field(default=20, ge=1, le=50)
 
@@ -49,6 +50,23 @@ class MissionCreate(BaseModel):
         if not normalized:
             raise ValueError("goal must contain non-whitespace characters")
         return normalized
+
+    @field_validator("project_id")
+    @classmethod
+    def validate_project_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        return canonical_project_id(value)
+
+class ProjectMemoryBindRequest(BaseModel):
+    store: Literal["cognition", "dgm_hub", "vault_chrome_knowledge"]
+    record_type: Literal["intent", "proposal", "decision", "verified_fact"]
+    record_id: str = Field(min_length=1, max_length=200)
+    project_id: str = Field(min_length=2, max_length=128)
+
+    model_config = ConfigDict(extra="forbid")
+
 
 class MissionBrowserTaskCreate(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=200)
@@ -525,6 +543,7 @@ def create_mission(mission_data: MissionCreate):
             "offset": mission_data.repository_offset,
             "page_size": mission_data.repository_page_size,
         },
+        project_id=mission_data.project_id,
     )
     if mission.status.value == "FAILED":
         return {
@@ -602,6 +621,93 @@ def list_verified_facts(
         scope=scope, limit=limit, subject=subject or None
     )
     return {"items": items, "count": len(items), "scope": scope, "subject": subject, "limit": limit, "source": "verified_reality_ledger"}
+
+
+@router.get("/memory/search")
+def search_project_memory(
+    project_id: str = Query(..., min_length=2, max_length=128),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Read-only search of canonical typed knowledge stores; never initializes indexes."""
+    from core.conversation_intelligence.project_memory_search import (
+        ProjectScopedMemorySearch, canonical_project_id, project_memory_store_paths,
+    )
+
+    try:
+        project_id = canonical_project_id(project_id)
+        combined = []
+        statuses = []
+        checked = 0
+        stores_included = []
+        stores_unavailable = []
+        for store_name, database in project_memory_store_paths():
+            if ProjectScopedMemorySearch.store_requires_existing_shm(database):
+                stores_unavailable.append(store_name)
+                continue
+            if not ProjectScopedMemorySearch.store_has_knowledge(database):
+                if ProjectScopedMemorySearch.store_is_unreadable(database):
+                    stores_unavailable.append(store_name)
+                continue
+            checked += 1
+            stores_included.append(store_name)
+            result = ProjectScopedMemorySearch(database, read_only=True).search(
+                project_id=project_id, query=q, limit=limit
+            )
+            statuses.append(result["status"])
+            for item in result["items"]:
+                item["store"] = store_name
+                combined.append(item)
+        combined.sort(key=lambda item: (
+            -len(item["matched_terms"]), item["record_type"], item["record_id"], item["store"]
+        ))
+        items = combined[:limit]
+        if items:
+            status = "ok"
+        elif checked == 0 and stores_unavailable:
+            status = "store_unavailable"
+        elif checked == 0:
+            status = "empty_store"
+        elif "empty_query" in statuses:
+            status = "empty_query"
+        elif "index_unavailable" in statuses:
+            status = "index_unavailable"
+        else:
+            status = "no_results"
+        return {"items": items, "count": len(items), "project_id": project_id, "query": q,
+                "limit": limit, "status": status, "source": "local_project_knowledge",
+                "stores_checked": checked, "stores_included": stores_included,
+                "stores_unavailable": stores_unavailable,
+                "stores_excluded": ["raw Vault/Chrome archive files", "RecoveryLedger conversation bodies",
+                                    "legacy MemoryEngine domain JSON"]}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@router.post("/memory/bind", status_code=201)
+def bind_project_memory_record(payload: ProjectMemoryBindRequest):
+    """Operator-only explicit association; no project is inferred from source metadata."""
+    from core.conversation_intelligence.project_memory_search import (
+        ProjectScopedMemorySearch, canonical_project_id, project_memory_store_paths,
+    )
+
+    stores = dict(project_memory_store_paths())
+    database = stores.get(payload.store)
+    if database is None or not ProjectScopedMemorySearch.store_has_knowledge(database):
+        raise HTTPException(status_code=404, detail="Selected knowledge store is not initialized.")
+    try:
+        ProjectScopedMemorySearch(database).bind_record(
+            payload.record_type, payload.record_id, payload.project_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "status": "bound",
+        "store": payload.store,
+        "record_type": payload.record_type,
+        "record_id": payload.record_id,
+        "project_id": canonical_project_id(payload.project_id),
+    }
+
 
 @router.get("/missions")
 def list_missions():

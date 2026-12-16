@@ -338,12 +338,14 @@ from core.organization.dgm_hub_meeting_observer import (
 class HubMeetingProposalRequest(BaseModel):
     source_event_id: str = Field(min_length=1, max_length=128)
     statement: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
 
     model_config = ConfigDict(extra="forbid")
 
 
 class HubMeetingDecisionRequest(BaseModel):
     statement: str = Field(min_length=1, max_length=4000)
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
     outcome: Literal["approved", "rejected"]
     rationale: str = Field(min_length=1, max_length=4000)
     accepted_proposal_ids: list[str] = Field(default_factory=list, max_length=50)
@@ -424,6 +426,12 @@ def record_hub_meeting_proposal(
     payload: HubMeetingProposalRequest,
 ):
     """Record a human-identified agent proposal linked to one immutable Hub event."""
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     observer = get_hub_meeting_observer()
     meeting = observer.store.get_meeting(conversation_id)
     if meeting is None:
@@ -445,9 +453,12 @@ def record_hub_meeting_proposal(
         source_message_id=payload.source_event_id,
     )
     try:
-        _hub_knowledge_store().save_proposal(proposal)
+        knowledge = _hub_knowledge_store()
+        knowledge.save_proposal(proposal, project_id=payload.project_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Project-scoped proposal persistence is unavailable.") from exc
     return {
         "proposal_id": proposal.proposal_id,
         "source_conversation_id": conversation_id,
@@ -464,6 +475,12 @@ def record_hub_meeting_decision(
     request: Request,
 ):
     """Persist an explicit operator-confirmed decision; agent consensus is never enough."""
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if payload.confirm is not True:
         raise HTTPException(
             status_code=400,
@@ -532,9 +549,12 @@ def record_hub_meeting_decision(
             decision,
             accepted_proposal_ids=accepted,
             rejected_proposal_ids=rejected,
+            project_id=payload.project_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Project-scoped decision persistence is unavailable.") from exc
     return {
         "decision_id": decision.decision_id,
         "statement": decision.statement,

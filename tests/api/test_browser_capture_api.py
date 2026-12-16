@@ -588,3 +588,34 @@ def test_untrusted_oldest_boundary_claim_is_not_echoed_as_effective_evidence(mon
         assert archived_record["oldest_boundary_evidence"] == "", provider
         assert archived_record["client_reported_oldest_boundary"] == "confirmed", provider
         assert archived_record["client_reported_oldest_boundary_evidence"] == "invented-dom-marker", provider
+
+
+
+def test_explicit_project_capture_binds_extracted_records_and_conflict_is_non_mutating(monkeypatch, tmp_path):
+    from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+
+    client, _ledger = _client(monkeypatch, tmp_path)
+    assert client.post("/recovery/browser-capture/discover", json=_discovery()).status_code == 200
+    assert client.post("/recovery/browser-capture/next", json={"provider": "chatgpt"}).status_code == 200
+    payload = _capture(content="Please preserve this explicit project intent.")
+    payload["project_id"] = "AndreVazao/DGM-MAT"
+    payload["messages"][1]["content"] = "I recommend keeping the capture pipeline unchanged."
+
+    first = client.post("/recovery/browser-capture/capture", json=payload)
+    assert first.status_code == 200, first.text
+    database = tmp_path / "storage" / "cognition" / "conversation_intelligence" / "knowledge.sqlite3"
+    knowledge = ConversationKnowledgeStore(database)
+    index = ProjectScopedMemorySearch(database, read_only=True)
+    assert index.search(project_id="andrevazao/dgm-mat", query="explicit project intent")["count"] == 1
+    assert index.search(project_id="andrevazao/dgm-mat", query="recommend keeping")["count"] == 1
+
+    conflicting = dict(payload)
+    conflicting["project_id"] = "Other/Project"
+    rejected = client.post("/recovery/browser-capture/capture", json=conflicting)
+    assert rejected.status_code == 503, rejected.text
+    assert "project-scoped knowledge indexing did not complete" in rejected.json()["detail"]
+    assert index.search(project_id="andrevazao/dgm-mat", query="explicit project intent")["count"] == 1
+    assert index.search(project_id="other/project", query="explicit project intent")["count"] == 0
+    assert knowledge.summary()["intents"] == 1
+    assert knowledge.summary()["proposals"] == 1

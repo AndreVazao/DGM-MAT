@@ -622,6 +622,7 @@ class MissionEngine:
         goal: str,
         description: str,
         repository_page: Dict[str, int] | None = None,
+        project_id: str | None = None,
     ) -> Mission:
         mission_id = f"mission_{uuid4().hex[:8]}"
 
@@ -629,6 +630,9 @@ class MissionEngine:
         status = MissionStatus.CREATED
         intent_decision = classify_mission_intent(goal)
         metadata = {"intent": intent_decision.to_dict()}
+        if project_id is not None:
+            from core.conversation_intelligence.project_memory_search import canonical_project_id
+            metadata["project_id"] = canonical_project_id(project_id)
         if intent_decision.intent == "list_repositories" and isinstance(repository_page, dict):
             try:
                 page_offset = max(0, min(int(repository_page.get("offset", 0)), 100000))

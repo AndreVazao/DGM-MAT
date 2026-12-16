@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
 from core.conversation_intelligence.verified_fact_consumer import record_completed_readonly_mission
+from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
 
 
 def _checkpoint(path, *, status="COMPLETED", handler="architecture_summary", **result_updates):
@@ -87,3 +88,21 @@ def test_consumer_rejects_missing_durable_checkpoint_and_action_link(tmp_path):
     checkpoint.write_text(json.dumps(payload), encoding="utf-8")
     assert record_completed_readonly_mission(checkpoint, knowledge_database=knowledge) is False
     assert ConversationKnowledgeStore(knowledge).list_verified_facts() == []
+
+
+def test_production_mission_consumer_binds_fact_to_explicit_project(tmp_path):
+    checkpoint = tmp_path / "mission_1234abcd.json"
+    knowledge = tmp_path / "knowledge.sqlite3"
+    payload = _checkpoint(checkpoint)
+    payload["metadata"]["project_id"] = "AndreVazao/DGM-MAT"
+    checkpoint.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    assert record_completed_readonly_mission(checkpoint, knowledge_database=knowledge) is True
+    result = ProjectScopedMemorySearch(knowledge, read_only=True).search(
+        project_id="andrevazao/dgm-mat", query="architecture_summary"
+    )
+    assert result["count"] == 1
+    assert result["items"][0]["record_type"] == "verified_fact"
+    assert result["items"][0]["provenance"]["kind"] == "verified_fact"
+    assert ProjectScopedMemorySearch(knowledge, read_only=True).search(
+        project_id="Other/Project", query="architecture_summary"
+    )["count"] == 0

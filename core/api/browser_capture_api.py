@@ -201,6 +201,8 @@ class BrowserCaptureRequest(BaseModel):
     sequence_order_conflict: bool = False
     adapter_version: str = Field(default="0.1.0", max_length=40)
     captured_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # Explicit project selected by the operator; omitted records remain unbound.
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -328,6 +330,12 @@ def mark_browser_conversation_blocked(payload: BrowserCaptureBlockRequest):
 
 @router.post("/capture")
 def archive_browser_conversation(payload: BrowserCaptureRequest):
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         source_url = _validate_provider_url(payload.provider, payload.url, payload.source_id)
     except ValueError as exc:
@@ -492,6 +500,22 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
             progress_store_path=cognition / "progress.sqlite3",
             knowledge_store_path=cognition / "knowledge.sqlite3",
         )
+        if payload.project_id is not None:
+            from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+            candidates = []
+            for message in normalized_record["messages"]:
+                role = str(message.get("role", "unknown")).casefold()
+                message_id = str(message.get("message_id", ""))
+                content = str(message.get("content", "")).strip()
+                if not content or not message_id:
+                    continue
+                if role == "user":
+                    candidates.append(("intent", _knowledge_id("intent", payload.provider, payload.source_id, message_id)))
+                elif role in {"assistant", "model"} and PROPOSAL_MARKERS.search(content):
+                    candidates.append(("proposal", _knowledge_id("proposal", payload.provider, payload.source_id, message_id)))
+            ProjectScopedMemorySearch(cognition / "knowledge.sqlite3").validate_bindings_available(
+                candidates, payload.project_id
+            )
         audits = pipeline.ingest_file(normalized_destination, provider=payload.provider)
         index_summary = pipeline.summarize(audits)
         knowledge = pipeline.knowledge_store
@@ -521,7 +545,7 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     evidence=[evidence_ref],
                     confidence=0.35,
                     reviewed_by_user=False,
-                ))
+                ), project_id=payload.project_id)
                 intent_ids.append(intent_id)
                 intent_evidence.append(evidence_ref)
                 if CONFIRMATION_MARKERS.search(content):
@@ -541,7 +565,7 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     source_message_id=message_id,
                     accepted=None,
                     decision_id=None,
-                ))
+                ), project_id=payload.project_id)
                 proposal_ids.append(proposal_id)
                 proposal_evidence.append(evidence_ref)
 
@@ -586,10 +610,16 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
         index_summary["confirmed_decisions_created"] = 0
         index_status = "indexed"
     except Exception as exc:
-        # Archival integrity is independent from intelligence indexing. Keep the
-        # raw capture and allow a later indexing retry; never lose a good archive.
+        # The immutable raw archive remains recoverable, but a scoped capture must
+        # never return success while its project binding is missing or uncertain.
         index_status = "failed"
         index_summary = {"error_type": type(exc).__name__}
+        if payload.project_id is not None:
+            raise HTTPException(
+                status_code=503,
+                detail=("Conversation archive is durable, but project-scoped knowledge indexing "
+                        "did not complete; retry the same capture after resolving the reported store error."),
+            ) from exc
 
     vault_status = "not_configured"
     vault_raw_archive_path = None

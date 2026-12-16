@@ -184,5 +184,11 @@ def record_completed_readonly_mission(
         evidence=evidence,
         confidence=1.0,
     )
-    store.save_verified_fact(fact)
+    # Validate explicit scope before persisting anything. The knowledge store then
+    # writes the fact and its immutable project binding in the same SQLite transaction.
+    project_id = metadata.get("project_id")
+    if project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        project_id = canonical_project_id(project_id)
+    store.save_verified_fact(fact, project_id=project_id)
     return existing is None

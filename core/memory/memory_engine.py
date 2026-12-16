@@ -15,7 +15,16 @@ class MemoryEngine:
         storage_manager.save_data("memory", filename, str(content))
 
     def search_memory(self, query: str, domain: Optional[str] = None) -> List[Dict[str, Any]]:
-        dgm_logger.info(f"MemoryEngine: Searching memory for: {query}")
+        """Legacy domain-file search is intentionally outside project-scoped memory v1.
+
+        These files have no explicit project identity or typed provenance. Returning
+        no results is not a successful search; callers must use the authenticated
+        /runtime/memory/search surface for the four project-bound knowledge types.
+        """
+        dgm_logger.warning(
+            "MemoryEngine: domain-file search is not implemented; legacy domain memory "
+            "is excluded from project-scoped searchable memory v1."
+        )
         return []
 
     def consolidate(self):
