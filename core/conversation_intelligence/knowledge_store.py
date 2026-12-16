@@ -193,6 +193,12 @@ class ConversationKnowledgeStore:
             (entity_type, entity_id, event_type, self._json(payload), self._now()),
         )
 
+    def bind_project_record(self, record_type: str, record_id: str, project_id: str) -> None:
+        """Attach one persisted knowledge record to an explicitly supplied project."""
+        from .project_memory_search import ProjectScopedMemorySearch
+
+        ProjectScopedMemorySearch(self.database_path).bind_record(record_type, record_id, project_id)
+
     def history(self, entity_type: str, entity_id: str) -> list[dict]:
         with self._connect() as db:
             rows = db.execute(

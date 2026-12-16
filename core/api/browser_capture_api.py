@@ -185,6 +185,7 @@ class BrowserMessage(BaseModel):
 
 class BrowserCaptureRequest(BaseModel):
     provider: Literal["chatgpt", "gemini", "grok", "deepseek", "qwen", "claude"]
+    project_id: str | None = Field(default=None, min_length=2, max_length=128)
     source_id: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=500)
     url: str = Field(min_length=12, max_length=2048)
@@ -522,6 +523,8 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     confidence=0.35,
                     reviewed_by_user=False,
                 ))
+                if payload.project_id:
+                    knowledge.bind_project_record("intent", intent_id, payload.project_id)
                 intent_ids.append(intent_id)
                 intent_evidence.append(evidence_ref)
                 if CONFIRMATION_MARKERS.search(content):
@@ -542,6 +545,8 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
                     accepted=None,
                     decision_id=None,
                 ))
+                if payload.project_id:
+                    knowledge.bind_project_record("proposal", proposal_id, payload.project_id)
                 proposal_ids.append(proposal_id)
                 proposal_evidence.append(evidence_ref)
 
@@ -583,6 +588,8 @@ def archive_browser_conversation(payload: BrowserCaptureRequest):
         index_summary["intent_candidates"] = len(intent_ids)
         index_summary["proposal_candidates"] = len(proposal_ids)
         index_summary["suggested_project"] = suggested_project
+        index_summary["explicit_project_id"] = payload.project_id
+        index_summary["project_binding"] = "bound" if payload.project_id else "unassigned"
         index_summary["confirmed_decisions_created"] = 0
         index_status = "indexed"
     except Exception as exc:
