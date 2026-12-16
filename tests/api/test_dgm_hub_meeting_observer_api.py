@@ -99,6 +99,10 @@ def test_proposal_is_linked_to_immutable_provider_event(tmp_path, monkeypatch):
     assert saved["source_conversation_id"] == "room-1"
     assert saved["source_message_id"] == provider_event["event_id"]
     assert saved["accepted"] is None
+    from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+    assert ProjectScopedMemorySearch(store.database_path, read_only=True).search(
+        project_id="andrevazao/dgm-mat", query="separar observação"
+    )["count"] == 1
 
 
 def test_decision_requires_explicit_confirmation(tmp_path, monkeypatch):
@@ -146,6 +150,7 @@ def test_confirmed_decision_records_operator_rationale_and_rejected_alternative(
             rationale="Precisamos de evidência real antes de delegar liderança.",
             accepted_proposal_ids=[accepted.proposal_id],
             rejected_proposal_ids=[rejected.proposal_id],
+            project_id="AndreVazao/DGM-MAT",
             confirm=True,
         ),
         _request(),
@@ -189,3 +194,28 @@ def test_decision_rejects_proposal_from_another_meeting(tmp_path, monkeypatch):
         )
 
     assert exc.value.status_code == 422
+
+
+def test_hub_decision_binding_conflict_rolls_back_decision_and_proposal_review(tmp_path, monkeypatch):
+    store, _observer = _meeting_store(tmp_path, monkeypatch)
+    knowledge = ConversationKnowledgeStore(store.database_path)
+    proposal = AIProposal(
+        proposal_id="prebound-proposal", statement="proposal from this meeting",
+        source_conversation_id="room-1",
+    )
+    knowledge.save_proposal(proposal, project_id="Other/Project")
+    with pytest.raises(HTTPException) as exc:
+        api.record_hub_meeting_decision(
+            "room-1",
+            api.HubMeetingDecisionRequest(
+                statement="Approve this proposal", outcome="approved",
+                rationale="Explicit operator decision", accepted_proposal_ids=[proposal.proposal_id],
+                project_id="Project/One", confirm=True,
+            ),
+            _request(),
+        )
+    assert exc.value.status_code == 422
+    saved = {item["proposal_id"]: item for item in knowledge.list_proposals()}[proposal.proposal_id]
+    assert saved["accepted"] is None
+    assert saved["decision_id"] is None
+    assert knowledge.list_decisions() == []
