@@ -13,7 +13,7 @@ _RECORDS = {
     "verified_fact": ("verified_facts", "fact_id", ("subject", "statement")),
 }
 _PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{1,127}$")
-_TOKEN = re.compile(r"[^\\W_][\\w.-]{1,63}", re.UNICODE)
+_TOKEN = re.compile(r"[^\W_][\w.-]{1,63}", re.UNICODE)
 
 
 class ProjectScopedMemorySearch:
