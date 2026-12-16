@@ -74,9 +74,11 @@ def test_project_memory_http_auth_and_operator_binding_are_enforced(monkeypatch,
     assert extension_denied.status_code == 403
 
     operator_token, _ = session_manager.create_session(
-        subject="memory-operator", scopes={"operator"}
+        subject="memory-operator", scopes={"local-client", "operator"}
     )
     operator_headers = {"Authorization": "Bearer " + operator_token}
+    from core.api.security_policy import SecurityScope, classify_request_path
+    assert classify_request_path("/runtime/memory/bind", "POST").scope is SecurityScope.OPERATOR
     bound = client.post(
         "/runtime/memory/bind",
         headers=operator_headers,
