@@ -758,6 +758,31 @@ class MissionEngine:
                     "message_sending": False,
                 }
 
+        diagnostic_commands = {
+            "system_summary": "system.summary",
+            "engines_inventory": "engines.inventory",
+            "ollama_status": "ollama.status",
+            "claude_status": "claude.status",
+        }
+        command_id = diagnostic_commands.get(intent_name)
+        if command_id is not None and intent_decision.supported:
+            readiness = self.command_executor.readiness(command_id)
+            if readiness.get("status") != "READY":
+                return {
+                    "status": "WAITING_FOR_CAPABILITY",
+                    "reason_code": readiness.get("reason_code", "DIAGNOSTIC_PREREQUISITE_UNAVAILABLE"),
+                    "reason": readiness.get("reason", "A required diagnostic prerequisite is unavailable."),
+                    "handler": intent_name,
+                    "command_id": command_id,
+                }
+            return {
+                "status": "READY",
+                "handler": intent_name,
+                "command_id": command_id,
+                "command_readiness": readiness,
+                "approval_required": bool(intent_decision.requires_approval),
+            }
+
         if intent_name in self.AUTO_RUN_READ_ONLY_INTENTS or intent_name == "repository_sync_worktree":
             if intent_decision.supported:
                 return {
