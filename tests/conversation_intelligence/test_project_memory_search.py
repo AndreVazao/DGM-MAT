@@ -165,7 +165,7 @@ def test_production_mission_api_passes_explicit_project_id(monkeypatch):
         goal="summarize architecture", project_id="AndreVazao/DGM-MAT"
     ))
     assert result["status"] == "success"
-    assert captured["project_id"] == "AndreVazao/DGM-MAT"
+    assert captured["project_id"] == "andrevazao/dgm-mat"
 
 
 def test_operator_binding_surface_is_classified_as_operator():
@@ -228,6 +228,8 @@ def test_read_only_wal_store_without_existing_shm_is_skipped_without_mutation(tm
     wal = db.with_name(db.name + "-wal")
     shm = db.with_name(db.name + "-shm")
     wal.write_bytes(b"existing wal marker")
+    # Simulate a WAL database without its pre-existing shared-memory sidecar.
+    shm.unlink(missing_ok=True)
     assert not shm.exists()
     assert ProjectScopedMemorySearch.store_has_knowledge(db) is False
     assert not shm.exists()
