@@ -8,12 +8,15 @@ from core.storage.models import ActionRecord
 
 def test_mission_created_in_one_process_is_executed_in_another():
     engine = MissionEngine()
+    # Use a platform-independent registered read-only executor: the
+    # system_summary diagnostic requires PowerShell, which is unavailable
+    # on Linux CI, so it cannot prove durable cross-process execution there.
     mission = engine.create_mission(
-        "show system summary",
+        "show architecture summary",
         "Cross-process contract lifecycle through the registered read-only executor",
     )
     assert mission.metadata["executor_readiness"]["status"] == "READY"
-    assert mission.metadata["executor_readiness"]["handler"] == "system_summary"
+    assert mission.metadata["executor_readiness"]["handler"] == "architecture_summary"
     action_id = mission.metadata["action_id"]
     child_code = r'''
 import os, sys, time
