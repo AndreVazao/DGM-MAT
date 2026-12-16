@@ -426,6 +426,12 @@ def record_hub_meeting_proposal(
     payload: HubMeetingProposalRequest,
 ):
     """Record a human-identified agent proposal linked to one immutable Hub event."""
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     observer = get_hub_meeting_observer()
     meeting = observer.store.get_meeting(conversation_id)
     if meeting is None:
@@ -472,6 +478,12 @@ def record_hub_meeting_decision(
     request: Request,
 ):
     """Persist an explicit operator-confirmed decision; agent consensus is never enough."""
+    if payload.project_id is not None:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        try:
+            canonical_project_id(payload.project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if payload.confirm is not True:
         raise HTTPException(
             status_code=400,
