@@ -112,7 +112,8 @@ class CommandExecutor:
             if executable:
                 break
         if not executable:
-            display = " or ".join(candidates)
+            display_names = {"powershell": "PowerShell", "pwsh": "pwsh"}
+            display = " or ".join(display_names.get(name, name) for name in candidates)
             return {
                 "status": "WAITING_FOR_CAPABILITY",
                 "reason_code": "COMMAND_UNAVAILABLE",
@@ -121,7 +122,7 @@ class CommandExecutor:
             }
 
         try:
-            root = self._safe_cwd()
+            self._safe_cwd()
         except (CommandDenied, OSError, RuntimeError) as exc:
             return {
                 "status": "WAITING_FOR_CAPABILITY",

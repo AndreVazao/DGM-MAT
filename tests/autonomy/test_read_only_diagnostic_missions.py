@@ -209,7 +209,7 @@ def test_system_summary_waits_when_allowed_root_is_missing(tmp_path, monkeypatch
     assert "No configured allowed root exists" in mission.metadata["executor_readiness"]["reason"]
     assert mission.metadata["approval_blocked"] is True
     assert "action_id" not in mission.metadata
-    assert not engine.action_queue.list_mission_execution_actions()
+    assert not _mission_queue_actions(engine, mission)
 
 
 def test_system_summary_is_queued_and_auto_approved_when_prerequisites_exist(tmp_path, monkeypatch):
@@ -251,7 +251,7 @@ def test_each_host_diagnostic_waits_when_its_executable_is_missing(
     assert reason_fragment in mission.metadata["executor_readiness"]["reason"]
     assert mission.metadata["approval_blocked"] is True
     assert "action_id" not in mission.metadata
-    assert not engine.action_queue.list_mission_execution_actions()
+    assert not _mission_queue_actions(engine, mission)
 
 
 @pytest.mark.parametrize(
@@ -275,7 +275,7 @@ def test_each_host_diagnostic_waits_when_allowed_root_is_missing(
     assert mission.metadata["executor_readiness"]["reason_code"] == "ALLOWED_ROOT_UNAVAILABLE"
     assert mission.metadata["approval_blocked"] is True
     assert "action_id" not in mission.metadata
-    assert not engine.action_queue.list_mission_execution_actions()
+    assert not _mission_queue_actions(engine, mission)
 
 
 @pytest.mark.parametrize(
