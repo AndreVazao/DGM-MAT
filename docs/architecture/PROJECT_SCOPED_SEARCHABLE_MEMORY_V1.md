@@ -2,12 +2,12 @@
 
 ## Project identity and association
 
-Search is local, lexical and read-only at query time. A record is visible only after a producer supplies an explicit project identifier or an authenticated operator explicitly binds it. Project identifiers are Unicode case-folded and compared case-insensitively. Conversation IDs, domains, archive metadata, message text, and inferred project suggestions are never substitutes for an explicit project ID.
+Search is local, lexical and read-only at query time. A record is visible only after a producer supplies an explicit project identifier or an authenticated operator explicitly binds it through POST /runtime/memory/bind. Project identifiers are case-folded and compared case-insensitively; accepted identifiers use a bounded ASCII repository/project syntax. Conversation IDs, domains, archive metadata, message text, and inferred project suggestions are never substitutes for an explicit project ID.
 
 Supported production association points:
 - Runtime mission creation accepts an optional explicit project_id; the durable mission receipt consumer binds its verified fact to that project.
-- Browser conversation capture accepts an optional explicit project_id and binds extracted user intents and AI proposals. Omitted values remain unbound.
-- DGM-HUB proposal and confirmed-decision endpoints accept an optional explicit project_id; a decision and its accepted/rejected proposal records are bound atomically in the project index.
+- Browser conversation capture accepts an optional explicit caller-supplied project_id and binds extracted user intents and AI proposals. Omitted values remain unbound; the value is never inferred from the conversation or suggested-project metadata.
+- DGM-HUB proposal and confirmed-decision endpoints accept an optional explicit project_id; a decision and its accepted/rejected proposal records are bound atomically within the project index.
 
 ## Canonical stores searched
 
@@ -30,3 +30,8 @@ Each database has its own project-binding and token-index tables. Results retain
 Only two additive tables are created: knowledge_project_bindings and knowledge_search_terms. Existing records remain unbound and invisible. Binding is immutable across projects and uses BEGIN IMMEDIATE to serialize first binds and index refreshes. Incompatible existing table schemas fail closed. Query-time access uses SQLite mode=ro and never creates files, directories, tables or indexes. Missing indexes are reported as index_unavailable until a write-side producer or explicit operator binding initializes them.
 
 Search is bounded to 200 query characters, 12 distinct terms, 50 returned records and 1,000 candidate records per store. Single-character Unicode tokens are supported. Result ordering is deterministic.
+
+
+## Operator binding API
+
+POST /runtime/memory/bind is classified as OPERATOR and accepts exactly one existing record type, record ID, store key and explicit project ID. It never searches for a project or derives one from conversation context. A binding cannot be reassigned to another project through this endpoint.
