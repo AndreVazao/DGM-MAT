@@ -10,6 +10,7 @@ from typing import Any
 from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
 from core.conversation_intelligence.models import VerifiedFact
 from core.storage.storage_manager import storage_manager
+from core.autonomy.mission_intent_router import classify_mission_intent
 
 
 _READ_ONLY_HANDLERS = frozenset({
@@ -64,6 +65,12 @@ def record_completed_readonly_mission(
         return False
     if checkpoint.get("status") != "COMPLETED":
         return False
+    goal = checkpoint.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        return False
+    intent = classify_mission_intent(goal)
+    if not intent.supported or intent.requires_approval is not False:
+        return False
 
     metadata = checkpoint.get("metadata")
     if not isinstance(metadata, dict):
@@ -76,6 +83,8 @@ def record_completed_readonly_mission(
         return False
     handler = result.get("handler")
     if not isinstance(handler, str) or handler not in _READ_ONLY_HANDLERS:
+        return False
+    if intent.intent != handler:
         return False
 
     if handler in _ORGANIZATION_HANDLERS:
@@ -91,9 +100,11 @@ def record_completed_readonly_mission(
             or result.get("code_mutation") is not False
         ):
             return False
-    elif result.get("read_only") is not True:
-        # Diagnostic and repository handlers must explicitly attest their fixed
-        # read-only contract in the executor result envelope.
+    elif handler in {"system_summary", "engines_inventory", "ollama_status", "claude_status"}:
+        command_ids = {"system_summary": "system.summary", "engines_inventory": "engines.inventory", "ollama_status": "ollama.status", "claude_status": "claude.status"}
+        if result.get("command_id") != command_ids[handler] or result.get("risk") != "READ" or result.get("returncode") != 0 or result.get("elevated") is not False:
+            return False
+    elif handler in {"conversation_search", "local_research"} and result.get("external_calls", 0) != 0:
         return False
 
     digest = hashlib.sha256(raw).hexdigest()
