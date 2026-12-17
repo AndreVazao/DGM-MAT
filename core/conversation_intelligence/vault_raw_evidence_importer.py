@@ -181,12 +181,15 @@ class VaultRawEvidenceImporter:
                 total_chars += len(body)
                 if total_chars > _MAX_TOTAL_TEXT_CHARS:
                     raise ValueError("Vault source exceeds the aggregate text limit")
+                sequence = message.get("sequence", index)
+                if type(sequence) is not int or not 0 <= sequence <= 100_000:
+                    sequence = index
                 parsed_messages.append({
                     "project_id": project_id,
                     "source_sha256": _sha256(raw),
                     "conversation_id": conversation_id,
                     "message_id": message_id,
-                    "sequence": int(message.get("sequence", index)) if type(message.get("sequence", index)) is int else index,
+                    "sequence": sequence,
                     "provider": provider.strip().casefold(),
                     "author": author,
                     "message_text": body,
@@ -199,7 +202,7 @@ class VaultRawEvidenceImporter:
                         "provider": provider.strip().casefold(),
                         "conversation_id": conversation_id,
                         "message_id": message_id,
-                        "sequence": int(message.get("sequence", index)) if type(message.get("sequence", index)) is int else index,
+                        "sequence": sequence,
                         "author": author,
                     },
                     "search_text": body.casefold(),
@@ -235,6 +238,13 @@ class VaultRawEvidenceImporter:
             parsed = self._parse_source(path, raw, project)
             if parsed is not None:
                 prepared.append(parsed)
+
+        # The same immutable file may have been copied into more than one Vault
+        # source folder. Collapse those copies before the transaction.
+        unique_sources: dict[str, dict[str, Any]] = {}
+        for source in prepared:
+            unique_sources.setdefault(source["source_sha256"], source)
+        prepared = list(unique_sources.values())
 
         self._ensure_schema()
         inserted_sources = 0
