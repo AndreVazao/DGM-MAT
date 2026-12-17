@@ -243,8 +243,13 @@ async def execute_approved_provider_request(
         # Do not expose adapter details; the approval remains consumed if already claimed.
         pass
     if not result.success:
-        status_code = 504 if result.code == "provider_timeout" else (
-            503 if result.code in {"provider_unavailable", "provider_not_registered", "registry_error"} else 409
+        status_code = (
+            504 if result.code == "provider_timeout" else
+            413 if result.code == "provider_response_too_large" else
+            503 if result.code in {
+                "provider_unavailable", "provider_model_not_found", "provider_not_configured",
+                "provider_not_registered", "registry_error",
+            } else 409
         )
         raise HTTPException(status_code=status_code, detail={"code": result.code})
     return {
