@@ -113,7 +113,7 @@ def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_p
 def test_malformed_executor_evidence_envelope_never_finishes_as_completed(tmp_path, monkeypatch):
     engine = _make_test_engine(tmp_path, monkeypatch)
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         return {
             "schema": "dgm-mat.command-result.v1",
             "command_id": "claude.status",
@@ -150,7 +150,7 @@ def test_diagnostic_failure_never_finishes_mission_as_completed(
 ):
     engine = _make_test_engine(tmp_path, monkeypatch)
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         return {
             "schema": "dgm-mat.command-result.v1",
             "command_id": command_id,
