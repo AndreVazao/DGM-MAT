@@ -93,8 +93,9 @@ class VaultRawEvidenceImporter:
             """)
 
     def _candidate_files(self) -> list[Path]:
+        project_folder = re.sub(r"[^a-zA-Z0-9._-]+", "-", self._requested_project_id).strip(".-_").lower()
         roots = (
-            self.root / "projects" / self._requested_project_id / "conversations",
+            self.root / "projects" / project_folder / "conversations",
             self.root / "providers" / "browser-captures",
             self.root / "providers" / "chrome-imports",
         )
@@ -201,7 +202,7 @@ class VaultRawEvidenceImporter:
                         "sequence": int(message.get("sequence", index)) if type(message.get("sequence", index)) is int else index,
                         "author": author,
                     },
-                    "search_text": body,
+                    "search_text": body.casefold(),
                 })
                 if len(parsed_messages) > _MAX_MESSAGES:
                     raise ValueError("Vault import exceeds the 5000-message batch limit")
@@ -306,13 +307,12 @@ class VaultRawEvidenceImporter:
             return {"status": "empty_query", "project_id": project, "items": [], "count": 0}
         if not self.database_path.is_file():
             return {"status": "index_unavailable", "project_id": project, "items": [], "count": 0}
-        placeholders = ",".join("?" for _ in tokens)
         with self._connect(read_only=True) as db:
             rows = db.execute(
                 "SELECT project_id,source_sha256,conversation_id,message_id,sequence,provider,author,"
                 "message_text,timestamp,provenance_json FROM raw_source_messages "
                 "WHERE project_id=? AND (" + " OR ".join(
-                    "instr(lower(search_text), lower(?)) > 0" for _ in tokens
+                    "instr(search_text, ?) > 0" for _ in tokens
                 ) + ") ORDER BY conversation_id,sequence LIMIT ?",
                 (project, *tokens, limit),
             ).fetchall()
