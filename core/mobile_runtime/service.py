@@ -524,6 +524,7 @@ class MobileConversationService:
 
     def _generate_response(self, thread_id: str, intent: IntentResult) -> str:
         thread = self.store.get_thread(thread_id)
+        self._last_local_llm_status = None
         if thread is None:
             return "A thread deixou de existir."
 

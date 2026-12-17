@@ -21,6 +21,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
     delay_chat = 0.0
     oversized_chat = False
     slow_drip_tags = False
+    redirect_tags = False
 
     def log_message(self, *_args):
         return
@@ -37,7 +38,11 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if self.path == "/api/tags" and self.slow_drip_tags:
+        if self.path == "/api/tags" and self.redirect_tags:
+            self.send_response(302)
+            self.send_header("Location", "http://example.com/api/tags")
+            self.end_headers()
+        elif self.path == "/api/tags" and self.slow_drip_tags:
             body = json.dumps({"models": [{"name": name} for name in self.models]}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -78,7 +83,7 @@ def _server():
         "ConfiguredOllamaHandler",
         (_OllamaHandler,),
         {"models": list(_OllamaHandler.models), "delay_chat": 0.0, "oversized_chat": False,
-         "slow_drip_tags": False},
+         "slow_drip_tags": False, "redirect_tags": False},
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -215,6 +220,15 @@ def test_health_never_claims_available_for_unconfigured_provider():
     assert result["available"] is False
     assert result["error_code"] == "OLLAMA_NOT_CONFIGURED"
     assert provider.health_metrics["last_check"] == 0
+
+
+def test_health_rejects_redirect_without_following_location():
+    with _server() as (url, handler):
+        handler.redirect_tags = True
+        provider = _provider(url)
+        health = provider.check_health()
+    assert health["available"] is False
+    assert health["error_code"] == "OLLAMA_UNAVAILABLE"
 
 
 def test_health_timeout_bounds_total_slow_drip_response():
