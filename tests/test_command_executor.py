@@ -346,11 +346,11 @@ def test_only_planted_copies_return_command_unavailable_without_execution(tmp_pa
     assert calls == []
 
 
-@pytest.mark.parametrize("relative_entry", ["", ".", "./bin", "bin", ".."])
+@pytest.mark.parametrize("relative_entry", ["", ".", "./bin", "bin", "..", os.pathsep, f".{os.pathsep}{os.pathsep}bin"])
 def test_relative_and_empty_path_entries_are_ignored(tmp_path, monkeypatch, relative_entry):
     cwd, allowed = tmp_path / "cwd", tmp_path / "allowed"
     (cwd / "bin").mkdir(parents=True); allowed.mkdir()
-    _make_executable(cwd / "pwsh"); _make_executable(cwd / "bin" / "pwsh")
+    _make_executable(cwd / "pwsh"); _make_executable(cwd / "bin" / "pwsh"); _make_executable(tmp_path / "pwsh")
     monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", relative_entry)
     ready = CommandExecutor(allowed_roots=[allowed], platform="posix").readiness("system.summary")
     assert ready["status"] == "WAITING_FOR_CAPABILITY" and ready["reason_code"] == "COMMAND_UNAVAILABLE"
