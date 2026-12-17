@@ -700,6 +700,32 @@ def search_unified_project_memory(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+@router.post("/memory/raw-import/recovery-domain")
+def import_recovery_domain_raw_evidence(
+    request: Request,
+    project_id: str = Query(..., min_length=2, max_length=128),
+):
+    """Import RecoveryLedger/domain files as raw evidence under an explicit project."""
+    principal = getattr(request.state, "dgm_principal", None)
+    if not isinstance(principal, dict) or "operator" not in set(principal.get("scopes") or ()):
+        raise HTTPException(status_code=403, detail="Authenticated OPERATOR scope is required.")
+    from core.conversation_intelligence.recovery_domain_raw_evidence_importer import (
+        RecoveryDomainImportConflict,
+        RecoveryDomainRawEvidenceImporter,
+    )
+    try:
+        return RecoveryDomainRawEvidenceImporter().import_sources(
+            project_id=project_id,
+            operator_subject=str(principal.get("subject") or ""),
+        )
+    except RecoveryDomainImportConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/memory/bind", status_code=201)
 def bind_project_memory_record(payload: ProjectMemoryBindRequest):
     """Operator-only explicit association; no project is inferred from source metadata."""
