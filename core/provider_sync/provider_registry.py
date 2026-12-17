@@ -100,9 +100,22 @@ def initialize_default_providers():
     Register trusted local inference explicitly; never import provider code from disk.
     FCC NVIDIA NIM is opt-in and remains unavailable until its security checks pass.
     """
-    if provider_registry.get_provider("ollama") is None:
+    if (
+        os.getenv("DGM_OLLAMA_ENABLED", "0").strip() == "1"
+        and os.getenv("DGM_OLLAMA_BASE_URL", "").strip()
+        and os.getenv("DGM_OLLAMA_MODEL", "").strip()
+        and provider_registry.get_provider("ollama") is None
+    ):
         from core.providers.local.ollama_adapter import OllamaProvider
-        provider_registry.register("ollama", OllamaProvider())
+        try:
+            adapter = OllamaProvider()
+            if adapter.config.get("configured") is True:
+                provider_registry.register("ollama", adapter)
+        except (TypeError, ValueError) as exc:
+            dgm_logger.warning(
+                f"ProviderRegistry: Ollama registration refused ({type(exc).__name__}); "
+                "explicit loopback host/model configuration is required."
+            )
     if os.getenv("DGM_FCC_NVIDIA_ENABLED", "0").strip() == "1":
         if provider_registry.get_provider("nvidia_nim") is None:
             from core.providers.remote.fcc_nvidia_provider import FccNvidiaProvider
