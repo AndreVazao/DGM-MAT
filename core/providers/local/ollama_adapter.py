@@ -164,7 +164,8 @@ class OllamaProvider(ProviderBase):
         body = None
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if len(body) > int(self.config["max_request_bytes"]):
+            request_limit = min(max(1, int(self.config["max_request_bytes"])), self.MAX_REQUEST_BYTES)
+            if len(body) > request_limit:
                 raise ValueError("Ollama request exceeds the configured byte limit")
         try:
             connection.request(
