@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
+from core.conversation_intelligence.models import AIProposal, UserDecision, UserIntent, VerifiedFact
+from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
+from core.conversation_intelligence.unified_project_memory_search import UnifiedProjectMemorySearch
+from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+
+
+def _seed_raw(root):
+    path = root / "projects" / "alpha" / "conversations" / "source.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "dgm-mat.vault-conversation.v1",
+        "provider": "chatgpt",
+        "conversation_id": "unified-conversation",
+        "messages": [
+            {"message_id": "classified-message", "role": "user", "content": "Unified phrase shared evidence", "sequence": 0},
+            {"message_id": "raw-message", "role": "assistant", "content": "Unified phrase raw only evidence", "sequence": 1},
+        ],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(encoded)
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _seed_knowledge(database):
+    store = ConversationKnowledgeStore(database)
+    project = "alpha"
+    store.save_intent(UserIntent(
+        intent_id="typed-intent", statement="Unified phrase typed intent",
+        source_conversation_id="typed-conversation", source_message_id="typed-intent-message",
+    ), project_id=project)
+    store.save_proposal(AIProposal(
+        proposal_id="typed-proposal", statement="Unified phrase typed proposal",
+        source_conversation_id="typed-conversation", source_message_id="typed-proposal-message",
+    ), project_id=project)
+    store.save_decision(UserDecision(
+        decision_id="typed-decision", statement="Unified phrase typed decision",
+        status="confirmed", source_conversation_id="typed-conversation",
+        source_message_id="typed-decision-message", confirmed_by_user=True,
+    ), project_id=project)
+    sha = "a" * 40
+    store.save_verified_fact(VerifiedFact(
+        fact_id="typed-fact",
+        subject="Unified phrase",
+        statement="Unified phrase technically verified",
+        scope="repository",
+        source_type="git_commit",
+        source_ref=f"https://github.com/AndreVazao/DGM-MAT/commit/{sha}",
+        source_sha=sha,
+        observed_at="2026-12-01T00:00:00Z",
+        verified_at="2026-12-02T00:00:00Z",
+        verified_by="test-fixture",
+        evidence=[f"commit:{sha}", f"https://github.com/AndreVazao/DGM-MAT/commit/{sha}"],
+    ), project_id=project)
+
+
+def _search(root, database):
+    importer = VaultRawEvidenceImporter(root)
+    source_sha = _seed_raw(root)
+    importer.import_project("alpha")
+    importer.classify_messages(project_id="alpha", items=[{
+        "source_sha256": source_sha,
+        "conversation_id": "unified-conversation",
+        "message_id": "classified-message",
+        "kind": "user_intent",
+    }], operator_subject="unit-test-operator")
+    _seed_knowledge(database)
+    return UnifiedProjectMemorySearch(
+        knowledge_stores=[("cognition", database)],
+        raw_importer=importer,
+    )
+
+
+def test_unified_search_covers_raw_classified_typed_and_verified_without_category_conflation(tmp_path):
+    root = tmp_path / "vault"
+    database = tmp_path / "knowledge.sqlite3"
+    search = _search(root, database)
+
+    result = search.search(project_id="alpha", query="Unified phrase", limit=20)
+    assert result["status"] == "ok"
+    assert result["count"] == 6
+    assert {item["kind"] for item in result["items"]} == {
+        "raw_source_evidence", "user_intent", "ai_proposal", "user_decision", "verified_fact",
+    }
+    assert len([item for item in result["items"] if item["category"] == "raw_classification"]) == 1
+    assert len([item for item in result["items"] if item["category"] == "raw_evidence"]) == 1
+    assert len([item for item in result["items"] if item["category"] == "project_knowledge"]) == 4
+    verified = [item for item in result["items"] if item["kind"] == "verified_fact"]
+    assert len(verified) == 1 and verified[0]["verified_fact"] is True
+    assert all(item["verified_fact"] is False for item in result["items"] if item["kind"] != "verified_fact")
+
+    classified = [item for item in result["items"] if item["category"] == "raw_classification"][0]
+    assert classified["source_sha256"]
+    assert classified["provenance"]["raw_source_link"]["message_id"] == "classified-message"
+    assert classified["provenance"]["raw_provenance"]["archive_relpath"].endswith("source.json")
+
+    # The same source message exists in both raw and classified tables, but only
+    # its classified representation is counted. An unclassified sibling remains raw.
+    assert not any(
+        item.get("message_id") == "classified-message" and item["kind"] == "raw_source_evidence"
+        for item in result["items"]
+    )
+    assert any(item.get("message_id") == "raw-message" and item["kind"] == "raw_source_evidence" for item in result["items"])
+
+
+def test_unified_kind_filter_project_isolation_and_deterministic_order(tmp_path):
+    search = _search(tmp_path / "vault", tmp_path / "knowledge.sqlite3")
+    first = search.search(project_id="alpha", query="Unified phrase", limit=20)
+    second = search.search(project_id="alpha", query="Unified phrase", limit=20)
+    assert first["items"] == second["items"]
+
+    intent = search.search(project_id="alpha", query="Unified phrase", kind="user_intent")
+    assert intent["count"] == 2
+    assert {item["category"] for item in intent["items"]} == {"raw_classification", "project_knowledge"}
+
+    only_raw = search.search(project_id="alpha", query="Unified phrase", kind="raw_source_evidence")
+    assert only_raw["count"] == 1
+    assert only_raw["items"][0]["message_id"] == "raw-message"
+
+    facts = search.search(project_id="alpha", query="Unified phrase", kind="verified_fact")
+    assert facts["count"] == 1
+    assert facts["items"][0]["verified_fact"] is True
+
+    other = search.search(project_id="beta", query="Unified phrase")
+    assert other["count"] == 0
+    assert other["items"] == []
+
+
+def test_unified_search_is_bounded_and_reports_unavailable_store(tmp_path):
+    root = tmp_path / "vault"
+    database = tmp_path / "corrupt.sqlite3"
+    database.write_bytes(b"not sqlite database")
+    search = UnifiedProjectMemorySearch(
+        knowledge_stores=[("cognition", database)],
+        raw_importer=VaultRawEvidenceImporter(root),
+    )
+    result = search.search(project_id="alpha", query="bounded query", limit=3)
+    assert result["status"] == "store_unavailable"
+    assert result["stores_unavailable"] == ["cognition"]
+    assert any(store["name"] == "cognition" and store["status"] == "unavailable" for store in result["stores"])
+
+    with __import__("pytest").raises(ValueError, match="between 1 and 50"):
+        search.search(project_id="alpha", query="bounded", limit=51)
+    with __import__("pytest").raises(ValueError, match="unsupported"):
+        search.search(project_id="alpha", query="bounded", kind="unknown")
+
+
+def test_unified_search_does_not_create_or_mutate_store_schema(tmp_path):
+    database = tmp_path / "knowledge.sqlite3"
+    _seed_knowledge(database)
+    raw_root = tmp_path / "vault"
+    importer = VaultRawEvidenceImporter(raw_root)
+    _seed_raw(raw_root)
+    importer.import_project("alpha")
+
+    def snapshot(path):
+        with sqlite3.connect(path) as db:
+            return db.execute(
+                "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+            ).fetchall()
+
+    before = snapshot(database)
+    result = UnifiedProjectMemorySearch(
+        knowledge_stores=[("cognition", database)],
+        raw_importer=importer,
+    ).search(project_id="alpha", query="Unified phrase")
+    after = snapshot(database)
+    assert result["read_only"] is True
+    assert before == after
+    assert ProjectScopedMemorySearch(database, read_only=True).search(
+        project_id="beta", query="Unified phrase"
+    )["count"] == 0
