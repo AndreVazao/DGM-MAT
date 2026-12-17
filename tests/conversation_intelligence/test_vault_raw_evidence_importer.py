@@ -157,3 +157,77 @@ def test_aggregate_message_count_is_checked_before_any_database_write(tmp_path, 
         importer.import_project("project/one")
 
     assert not importer.database_path.exists()
+
+
+def test_duplicate_conversation_entries_rejected_before_database_creation(tmp_path):
+    root = tmp_path / "vault"
+    source = root / "providers" / "chrome-imports" / "dup.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({
+        "schema": "dgm-mat.chrome-conversation-capture.v1", "provider": "chatgpt",
+        "conversations": [
+            {"conversation_id": "c1", "messages": [{"message_id": "m1", "author": "user", "content": "one"}]},
+            {"conversation_id": "c1", "messages": [{"message_id": "m1", "author": "user", "content": "two"}]},
+        ],
+    }), encoding="utf-8")
+    importer = VaultRawEvidenceImporter(root)
+    with pytest.raises(ValueError, match="duplicate message ids"):
+        importer.import_project("alpha")
+    assert not importer.database_path.exists()
+
+
+def test_explicit_assignment_to_other_project_is_never_contradicted(tmp_path):
+    root = tmp_path / "vault"
+    source = root / "providers" / "browser-captures" / "chatgpt" / "cap.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({
+        "schema": "dgm-mat.vault-conversation.v1", "provider": "chatgpt",
+        "conversation_id": "c1",
+        "project_assignment": {"project_id": "beta", "status": "explicit"},
+        "messages": [{"message_id": "m1", "role": "user", "content": "beta evidence"}],
+    }), encoding="utf-8")
+    importer = VaultRawEvidenceImporter(root)
+    with pytest.raises(ValueError, match="different project"):
+        importer.import_project("alpha")
+    assert not importer.database_path.exists()
+    assert importer.import_project("beta")["messages_imported"] == 1
+
+
+def test_runtime_symlink_cannot_redirect_evidence_store_outside_vault(tmp_path):
+    root = tmp_path / "vault"
+    _write_source(root / "projects" / "alpha" / "conversations" / "a.json")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "runtime").symlink_to(outside, target_is_directory=True)
+    importer = VaultRawEvidenceImporter(root)
+    with pytest.raises(ValueError, match="symlink"):
+        importer.import_project("alpha")
+    assert not (outside / "raw_evidence.sqlite3").exists()
+
+
+def test_non_regular_candidate_files_are_ignored(tmp_path):
+    import os
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable")
+    root = tmp_path / "vault"
+    folder = root / "providers" / "chrome-imports"
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "pipe.json")
+    _write_source(folder / "real.json", text="regular evidence")
+    importer = VaultRawEvidenceImporter(root)
+    assert importer.import_project("alpha")["messages_imported"] == 1
+
+
+def test_oversized_timestamp_rejected_before_database_creation(tmp_path):
+    root = tmp_path / "vault"
+    source = root / "providers" / "chrome-imports" / "m.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({
+        "schema": "dgm-mat.chrome-conversation-capture.v1", "provider": "chatgpt",
+        "conversations": [{"conversation_id": "c1", "messages": [
+            {"message_id": "m1", "author": "user", "content": "hi", "timestamp": "T" * 1000}]}],
+    }), encoding="utf-8")
+    importer = VaultRawEvidenceImporter(root)
+    with pytest.raises(ValueError, match="timestamp"):
+        importer.import_project("alpha")
+    assert not importer.database_path.exists()

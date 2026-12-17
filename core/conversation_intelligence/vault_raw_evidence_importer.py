@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,14 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _validated_timestamp(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 128:
+        raise ValueError("Vault message timestamp is invalid")
+    return value
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -46,6 +55,14 @@ class VaultRawEvidenceImporter:
         self.database_path = self.root / "runtime" / "raw_evidence.sqlite3"
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        runtime_dir = self.database_path.parent
+        if runtime_dir.is_symlink() or self.database_path.is_symlink():
+            raise ValueError("Vault raw evidence store must not be a symlink")
+        if runtime_dir.exists():
+            try:
+                runtime_dir.resolve().relative_to(self.root)
+            except ValueError as exc:
+                raise ValueError("Vault raw evidence store escapes the Vault root") from exc
         if read_only:
             if not self.database_path.is_file():
                 raise FileNotFoundError(self.database_path)
@@ -114,6 +131,12 @@ class VaultRawEvidenceImporter:
                     item = current_path / name
                     if item.suffix.casefold() != ".json" or item.is_symlink():
                         continue
+                    try:
+                        mode = item.lstat().st_mode
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(mode):
+                        continue
                     resolved = item.resolve()
                     try:
                         resolved.relative_to(root_resolved)
@@ -146,9 +169,23 @@ class VaultRawEvidenceImporter:
             if not isinstance(conversations, list):
                 raise ValueError("Chrome capture conversations must be a list")
 
+        # Never contradict an explicit project assignment recorded in the
+        # source itself; suggested/unassigned metadata is not trusted either.
+        assignment = payload.get("project_assignment")
+        declared = []
+        if isinstance(assignment, dict) and assignment.get("status") == "explicit":
+            declared.append(assignment.get("project_id"))
+        if payload.get("project_id") is not None:
+            declared.append(payload.get("project_id"))
+        for value in declared:
+            if not isinstance(value, str) or canonical_project_id(value) != project_id:
+                raise ValueError("Vault source is explicitly assigned to a different project; no records were written")
         provider_default = payload.get("provider")
+        if provider_default is not None and (not isinstance(provider_default, str) or len(provider_default) > 100):
+            raise ValueError("Vault provider is missing or invalid")
         parsed_messages: list[dict[str, Any]] = []
         conversation_ids: set[str] = set()
+        seen_message_keys: set[tuple[str, str]] = set()
         total_chars = 0
         for conversation in conversations:
             if not isinstance(conversation, dict):
@@ -172,8 +209,9 @@ class VaultRawEvidenceImporter:
                 body = message.get("content")
                 if not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 500:
                     raise ValueError("Vault message id is missing or invalid")
-                if message_id in seen_ids:
+                if message_id in seen_ids or (conversation_id, message_id) in seen_message_keys:
                     raise ValueError("Vault conversation contains duplicate message ids")
+                seen_message_keys.add((conversation_id, message_id))
                 if not isinstance(author, str) or not author.strip() or len(author) > 100:
                     raise ValueError("Vault message author is missing or invalid")
                 if not isinstance(body, str) or len(body) > _MAX_MESSAGE_CHARS:
@@ -194,7 +232,7 @@ class VaultRawEvidenceImporter:
                     "provider": provider.strip().casefold(),
                     "author": author,
                     "message_text": body,
-                    "timestamp": message.get("timestamp") if isinstance(message.get("timestamp"), str) else None,
+                    "timestamp": _validated_timestamp(message.get("timestamp")),
                     "provenance": {
                         "source_kind": "vault_raw_archive",
                         "archive_relpath": relative,
@@ -235,7 +273,10 @@ class VaultRawEvidenceImporter:
             total_bytes += size
             if total_bytes > _MAX_TOTAL_BYTES:
                 raise ValueError("Vault import exceeds the 16 MiB aggregate file limit")
-            raw = path.read_bytes()
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_FILE_BYTES + 1)
+            if len(raw) > _MAX_FILE_BYTES:
+                raise ValueError("Vault source exceeds the 2 MiB per-file limit")
             parsed = self._parse_source(path, raw, project)
             if parsed is not None:
                 prepared.append(parsed)

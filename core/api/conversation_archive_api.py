@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -45,14 +47,19 @@ def _require_vault_operator(request: Request) -> None:
 def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
     """Import raw Vault messages as unclassified, project-bound source evidence."""
     _require_vault_operator(request)
+    from core.conversation_intelligence.project_memory_search import canonical_project_id
     from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        canonical_project_id(payload.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         return VaultRawEvidenceImporter().import_project(payload.project_id)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Vault root or selected archive is unavailable.") from exc
-    except OSError as exc:
+    except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="Local Vault read/write failed.") from exc
 
 
@@ -70,5 +77,5 @@ def search_vault_raw_evidence(
         return VaultRawEvidenceImporter().search(project_id=project_id, query=q, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except OSError as exc:
+    except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="Local Vault search store is unavailable.") from exc
