@@ -118,6 +118,7 @@ def test_mobile_local_llm_uses_exact_configured_model_and_exposes_provenance(tmp
         return {"available": True, "models": ["other:latest", "exact-model:7b"], "model": "exact-model:7b"}
     def generated(provider, messages, **kwargs):
         observed["model"] = provider.config["model"]
+        observed["prompt"] = messages[-1]["content"]
         return {
             "response": "resposta local real",
             "provenance": {
@@ -134,6 +135,8 @@ def test_mobile_local_llm_uses_exact_configured_model_and_exposes_provenance(tmp
         )
     assert answer == "resposta local real"
     assert observed["model"] == "exact-model:7b"
+    assert "\\n" not in observed["prompt"]
+    assert "Detected intent: chat\n" in observed["prompt"]
     assert service._last_local_llm_status["provenance"]["model"] == "exact-model:7b"
 
 

@@ -725,17 +725,17 @@ class MobileConversationService:
             return None
 
         history = thread.messages[-10:]
-        transcript = "\\n".join(
+        transcript = "\n".join(
             f"{message.role.upper()}: {message.content}" for message in history
         )
         prompt = (
             "You are the lightweight local assistant inside DGM-MAT. "
             "Reply in European Portuguese. Preserve the user's intent. "
-            "Do not claim an action was executed unless the runtime explicitly says so.\\n\\n"
-            f"Detected intent: {intent.intent}\\n"
-            f"Project: {thread.project or 'unknown'}\\n"
-            f"Repository: {thread.repository or 'unknown'}\\n"
-            f"Conversation:\\n{transcript}\\n\\nAssistant:"
+            "Do not claim an action was executed unless the runtime explicitly says so.\n\n"
+            f"Detected intent: {intent.intent}\n"
+            f"Project: {thread.project or 'unknown'}\n"
+            f"Repository: {thread.repository or 'unknown'}\n"
+            f"Conversation:\n{transcript}\n\nAssistant:"
         )[-11000:]
         try:
             generated = provider.generate_with_metadata([
