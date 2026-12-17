@@ -35,6 +35,9 @@ def _seed_knowledge(database):
         intent_id="typed-intent", statement="Unified phrase typed intent",
         source_conversation_id="typed-conversation", source_message_id="typed-intent-message",
     ), project_id=project)
+    store.save_intent(UserIntent(
+        intent_id="legacy-unbound", statement="Unified phrase legacy unscoped",
+    ))
     store.save_proposal(AIProposal(
         proposal_id="typed-proposal", statement="Unified phrase typed proposal",
         source_conversation_id="typed-conversation", source_message_id="typed-proposal-message",
@@ -43,7 +46,8 @@ def _seed_knowledge(database):
         decision_id="typed-decision", statement="Unified phrase typed decision",
         status="confirmed", source_conversation_id="typed-conversation",
         source_message_id="typed-decision-message", confirmed_by_user=True,
-    ), project_id=project)
+    ))
+    ProjectScopedMemorySearch(database).bind_record("decision", "typed-decision", project)
     sha = "a" * 40
     store.save_verified_fact(VerifiedFact(
         fact_id="typed-fact",
@@ -91,6 +95,7 @@ def test_unified_search_covers_raw_classified_typed_and_verified_without_categor
     assert len([item for item in result["items"] if item["category"] == "raw_classification"]) == 1
     assert len([item for item in result["items"] if item["category"] == "raw_evidence"]) == 1
     assert len([item for item in result["items"] if item["category"] == "project_knowledge"]) == 4
+    assert not any(item.get("record_id") == "legacy-unbound" for item in result["items"])
     verified = [item for item in result["items"] if item["kind"] == "verified_fact"]
     assert len(verified) == 1 and verified[0]["verified_fact"] is True
     assert all(item["verified_fact"] is False for item in result["items"] if item["kind"] != "verified_fact")
