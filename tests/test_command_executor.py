@@ -409,8 +409,11 @@ def test_absolute_path_symlink_alias_inside_cwd_or_allowed_root_is_rejected(tmp_
     cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
     cwd.mkdir(); allowed.mkdir(); system.mkdir()
     _make_executable(system / "pwsh")
-    (cwd / "system-bin").symlink_to(system, target_is_directory=True)
-    (allowed / "system-bin").symlink_to(system, target_is_directory=True)
+    try:
+        (cwd / "system-bin").symlink_to(system, target_is_directory=True)
+        (allowed / "system-bin").symlink_to(system, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation is not permitted on this runner")
     monkeypatch.chdir(cwd)
     for path_entry in (str(cwd / "system-bin"), str(allowed / "system-bin")):
         monkeypatch.setenv("PATH", path_entry)
