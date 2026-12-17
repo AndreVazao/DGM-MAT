@@ -682,16 +682,16 @@ class VaultRawEvidenceImporter:
         project_id: str,
         kind: str,
         query: str = "",
-        limit: int = 20,
+        limit: int | None = 20,
     ) -> dict[str, Any]:
-        """Search explicitly classified records by project, kind and provenance."""
+        """Search classified records; None pages the complete deterministic result set."""
         project = canonical_project_id(project_id)
         if kind not in {"user_intent", "ai_proposal", "user_decision"}:
             raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
         if type(query) is not str or len(query) > 200:
             raise ValueError("query must be at most 200 characters")
-        if type(limit) is not int or not 1 <= limit <= 50:
-            raise ValueError("limit must be between 1 and 50")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 50):
+            raise ValueError("limit must be between 1 and 50, or None for complete internal search")
         if not self.database_path.is_file():
             return {"status": "index_unavailable", "project_id": project, "kind": kind, "items": [], "count": 0}
         with self._connect(read_only=True) as db:
@@ -713,20 +713,29 @@ class VaultRawEvidenceImporter:
         if tokens:
             clauses.append("(" + " OR ".join("instr(m.search_text, ?) > 0" for _ in tokens) + ")")
             params.extend(tokens)
-        params.append(limit)
+        page_size = 250
+        rows = []
+        offset = 0
         with self._connect(read_only=True) as db:
-            rows = db.execute(
-                "SELECT c.project_id,c.kind,c.classified_at,c.operator_subject,"
-                "c.provenance_json,m.source_sha256,m.conversation_id,m.message_id,"
-                "m.sequence,m.provider,m.author,m.message_text,m.timestamp "
-                "FROM raw_message_classifications AS c "
-                "JOIN raw_source_messages AS m ON "
-                "m.source_sha256=c.source_sha256 AND m.conversation_id=c.conversation_id "
-                "AND m.message_id=c.message_id AND m.project_id=c.project_id "
-                "WHERE " + " AND ".join(clauses) +
-                " ORDER BY c.classified_at,c.source_sha256,m.sequence LIMIT ?",
-                tuple(params),
-            ).fetchall()
+            while True:
+                page = db.execute(
+                    "SELECT c.project_id,c.kind,c.classified_at,c.operator_subject,"
+                    "c.provenance_json,m.source_sha256,m.conversation_id,m.message_id,"
+                    "m.sequence,m.provider,m.author,m.message_text,m.timestamp "
+                    "FROM raw_message_classifications AS c "
+                    "JOIN raw_source_messages AS m ON "
+                    "m.source_sha256=c.source_sha256 AND m.conversation_id=c.conversation_id "
+                    "AND m.message_id=c.message_id AND m.project_id=c.project_id "
+                    "WHERE " + " AND ".join(clauses) +
+                    " ORDER BY c.classified_at,c.source_sha256,c.conversation_id,c.message_id LIMIT ? OFFSET ?",
+                    tuple([*params, page_size, offset]),
+                ).fetchall()
+                rows.extend(page)
+                if len(page) < page_size or (limit is not None and len(rows) >= limit):
+                    break
+                offset += len(page)
+            if limit is not None:
+                rows = rows[:limit]
         items = [{
             "record_type": "classified_raw_evidence",
             "kind": row["kind"],

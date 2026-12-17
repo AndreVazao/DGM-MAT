@@ -205,3 +205,70 @@ def test_unified_tokenless_query_is_rejected(tmp_path):
     search = _search(tmp_path / "vault", tmp_path / "knowledge.sqlite3")
     with pytest.raises(ValueError, match="searchable token"):
         search.search(project_id="alpha", query="!!!")
+
+ 
+def test_unified_classification_dedup_is_independent_of_raw_and_classified_50_caps(tmp_path):
+    root = tmp_path / "vault"
+    importer = VaultRawEvidenceImporter(root)
+    source_path = root / "projects" / "alpha" / "conversations" / "many.json"
+    source_path.parent.mkdir(parents=True, exist_ok=True)
+    messages = [
+        {"message_id": "aaa-target" if index == 0 else f"message-{index:03d}",
+         "role": "user", "content": "cap boundary target phrase", "sequence": index}
+        for index in range(65)
+    ]
+    payload = {"schema": "dgm-mat.vault-conversation.v1", "provider": "chatgpt",
+               "conversation_id": "many-conversation", "messages": messages}
+    encoded = json.dumps(payload).encode("utf-8")
+    source_path.write_bytes(encoded)
+    source_sha = hashlib.sha256(encoded).hexdigest()
+    importer.import_project("alpha")
+    classifications = [{
+        "source_sha256": source_sha, "conversation_id": "many-conversation",
+        "message_id": f"message-{index:03d}", "kind": "user_intent",
+    } for index in range(1, 65)]
+    classifications.append({
+        "source_sha256": source_sha, "conversation_id": "many-conversation",
+        "message_id": "aaa-target", "kind": "user_intent",
+    })
+    importer.classify_messages(project_id="alpha", items=classifications,
+                               operator_subject="test-operator")
+    search = UnifiedProjectMemorySearch(knowledge_stores=[], raw_importer=importer)
+
+    all_kinds = search.search(project_id="alpha", query="cap boundary target phrase", limit=50)
+    assert all_kinds["classification_resolution"]["status"] == "complete"
+    assert not any(item.get("message_id") == "aaa-target" and item["kind"] == "raw_source_evidence"
+                   for item in all_kinds["items"])
+    classified = [item for item in all_kinds["items"] if item.get("message_id") == "aaa-target"]
+    assert len(classified) == 1 and classified[0]["kind"] == "user_intent"
+
+    only_intent = search.search(project_id="alpha", query="cap boundary target phrase",
+                                kind="user_intent", limit=50)
+    assert any(item.get("message_id") == "aaa-target" and item["kind"] == "user_intent"
+               for item in only_intent["items"])
+    only_raw = search.search(project_id="alpha", query="cap boundary target phrase",
+                             kind="raw_source_evidence", limit=50)
+    assert not any(item.get("message_id") == "aaa-target" for item in only_raw["items"])
+
+
+def test_unified_search_rejects_more_than_twelve_unique_query_tokens(tmp_path):
+    search = _search(tmp_path / "vault", tmp_path / "knowledge.sqlite3")
+    query = " ".join(f"token{index}" for index in range(13))
+    with pytest.raises(ValueError, match="at most 12 unique"):
+        search.search(project_id="alpha", query=query)
+
+
+def test_unified_search_suppresses_raw_when_classification_resolution_is_unavailable(tmp_path):
+    root = tmp_path / "vault"
+    importer = VaultRawEvidenceImporter(root)
+    _seed_raw(root)
+    importer.import_project("alpha")
+    with sqlite3.connect(importer.database_path) as db:
+        db.execute("DROP TABLE raw_message_classifications")
+    result = UnifiedProjectMemorySearch(knowledge_stores=[], raw_importer=importer).search(
+        project_id="alpha", query="Unified phrase", limit=20
+    )
+    assert result["classification_resolution"]["status"] == "incomplete"
+    assert result["status"] == "partial_store_unavailable"
+    assert not any(item["kind"] == "raw_source_evidence" for item in result["items"])
+    assert "raw_vault" in result["stores_unavailable"]

@@ -66,7 +66,9 @@ class UnifiedProjectMemorySearch:
             raise ValueError("limit must be an integer between 1 and 50")
         if kind is not None and kind not in _KINDS:
             raise ValueError("unsupported unified memory kind")
-        tokens = list(dict.fromkeys(token.casefold() for token in _TOKEN.findall(query)))[:12]
+        tokens = list(dict.fromkeys(token.casefold() for token in _TOKEN.findall(query)))
+        if len(tokens) > 12:
+            raise ValueError("query must contain at most 12 unique searchable tokens")
         if not tokens:
             raise ValueError("query must contain at least one searchable token")
 
@@ -74,6 +76,7 @@ class UnifiedProjectMemorySearch:
         stores: list[dict[str, Any]] = []
         unavailable: list[str] = []
         classified_message_keys: set[tuple[str, str, str]] = set()
+        classification_resolution_complete = False
 
         # Raw Vault records and their explicit classifications share one
         # physical store. The classified form wins for the same source message.
@@ -83,6 +86,32 @@ class UnifiedProjectMemorySearch:
             raw_importer = self._raw_importer or VaultRawEvidenceImporter()
             raw_path = raw_importer.database_path
             if raw_path.is_file():
+                # Resolve every classified identity independently of query and result caps.
+                with raw_importer._connect(read_only=True) as classification_db:
+                    table = classification_db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_message_classifications'"
+                    ).fetchone()
+                    if table is None:
+                        raw_status = "classification_index_unavailable"
+                    else:
+                        offset = 0
+                        page_size = 500
+                        while True:
+                            key_page = classification_db.execute(
+                                "SELECT source_sha256,conversation_id,message_id "
+                                "FROM raw_message_classifications WHERE project_id=? "
+                                "ORDER BY source_sha256,conversation_id,message_id LIMIT ? OFFSET ?",
+                                (project, page_size, offset),
+                            ).fetchall()
+                            classified_message_keys.update((
+                                str(row["source_sha256"] or ""),
+                                str(row["conversation_id"] or ""),
+                                str(row["message_id"] or ""),
+                            ) for row in key_page)
+                            if len(key_page) < page_size:
+                                classification_resolution_complete = True
+                                break
+                            offset += len(key_page)
                 raw_result = raw_importer.search(
                     project_id=project, query=query, limit=_MAX_STORE_RESULTS,
                 )
@@ -119,11 +148,12 @@ class UnifiedProjectMemorySearch:
                             project_id=project,
                             kind=classification_kind,
                             query=query,
-                            limit=_MAX_STORE_RESULTS,
+                            limit=None,
                         )
                         classified_status = classified.get("status", "unknown")
                         if classified_status in {"index_unavailable", "classification_index_unavailable"}:
                             raw_status = "index_unavailable"
+                            classification_resolution_complete = False
                         elif classified_status not in {"ok", "no_results"}:
                             raw_status = "unavailable"
                         for entry in classified.get("items", []):
@@ -135,7 +165,6 @@ class UnifiedProjectMemorySearch:
                                 str(entry.get("conversation_id") or ""),
                                 str(entry.get("message_id") or ""),
                             )
-                            classified_message_keys.add(key)
                             if kind not in (None, classification_kind):
                                 continue
                             results.append({
@@ -164,6 +193,7 @@ class UnifiedProjectMemorySearch:
                 if raw_status in {"unavailable", "index_unavailable"}:
                     unavailable.append("raw_vault")
             else:
+                classification_resolution_complete = True
                 stores.append({"name": "raw_vault", "status": "not_present", "records_returned_before_deduplication": 0})
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             stores.append({
@@ -173,6 +203,14 @@ class UnifiedProjectMemorySearch:
                 "records_returned_before_deduplication": 0,
             })
             unavailable.append("raw_vault")
+
+        # Never present raw as definitive when the classification index was incomplete.
+        if not classification_resolution_complete:
+            results = [item for item in results if item.get("kind") != "raw_source_evidence"]
+            if "raw_vault" not in unavailable:
+                unavailable.append("raw_vault")
+            if raw_status not in {"unavailable", "index_unavailable", "classification_index_unavailable"}:
+                raw_status = "classification_resolution_incomplete"
 
         # Suppress the raw row whenever its explicit classification is present.
         if classified_message_keys:
@@ -277,4 +315,10 @@ class UnifiedProjectMemorySearch:
             "provider_contacted": False,
             "ranking": "matched_token_count_desc_then_kind_category_store_record_identity",
             "deduplication": "classified_raw_message_replaces_raw_source_message",
+            "classification_resolution": {
+                "status": "complete" if classification_resolution_complete else "incomplete",
+                "keys_scanned": len(classified_message_keys),
+                "raw_results_suppressed_when_incomplete": True,
+            },
+            "query_token_policy": "reject_more_than_12_unique_tokens",
         }
