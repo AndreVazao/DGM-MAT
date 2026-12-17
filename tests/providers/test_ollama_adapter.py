@@ -173,7 +173,11 @@ def test_input_limits_are_enforced_before_http_request():
     with _server() as (url, _handler):
         provider = _provider(url)
         with pytest.raises(ValueError, match="total character"):
-            provider.generate([{"role": "user", "content": "x" * 30001}])
+            provider.generate([
+                {"role": "user", "content": "x" * 11000},
+                {"role": "assistant", "content": "y" * 11000},
+                {"role": "user", "content": "z" * 11000},
+            ])
 
 
 def test_health_never_claims_available_for_unconfigured_provider():
