@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.api.repository_learning_api import repository_learning_service
 from core.conversation_intelligence.telescope_archive_importer import TelescopeArchiveImporter
@@ -23,3 +24,49 @@ def import_telescope_conversations():
         return telescope_archive_importer.import_latest(repositories=repositories)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+class VaultRawImportRequest(BaseModel):
+    project_id: str = Field(min_length=2, max_length=128)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def _require_vault_operator(request: Request) -> None:
+    principal = getattr(request.state, "dgm_principal", {}) or {}
+    scopes = set(principal.get("scopes") or ())
+    if not isinstance(principal, dict) or not principal.get("session_id") or "operator" not in scopes:
+        raise HTTPException(status_code=403, detail="Authenticated operator scope is required.")
+
+
+@router.post("/vault/raw-import")
+def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
+    """Import raw Vault messages as unclassified, project-bound source evidence."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().import_project(payload.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Vault root or selected archive is unavailable.") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Local Vault read/write failed.") from exc
+
+
+@router.get("/vault/raw-search")
+def search_vault_raw_evidence(
+    request: Request,
+    project_id: str = Query(..., min_length=2, max_length=128),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Read-only lexical search over raw source messages bound to one explicit project."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().search(project_id=project_id, query=q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Local Vault search store is unavailable.") from exc
