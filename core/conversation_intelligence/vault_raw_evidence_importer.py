@@ -172,6 +172,8 @@ class VaultRawEvidenceImporter:
                     "archive_relpath": path.relative_to(self.root).as_posix(),
                     "size_bytes": len(raw),
                 })
+                if len(sources) > _MAX_FILES:
+                    raise ValueError("Vault pool inventory exceeds the 100-file batch limit")
         # A digest is the selection identity; repeated copies appear once.
         unique = {item["source_sha256"]: item for item in sources}
         return {
@@ -209,7 +211,10 @@ class VaultRawEvidenceImporter:
         missing = selected - found
         if missing:
             raise ValueError("One or more explicitly selected shared-pool source SHA-256 values were not found")
-        return sorted(set(candidates + pool_candidates), key=lambda path: str(path).casefold())
+        combined = sorted(set(candidates + pool_candidates), key=lambda path: str(path).casefold())
+        if len(combined) > _MAX_FILES:
+            raise ValueError("Vault raw import exceeds the 100-file batch limit")
+        return combined
 
     def _parse_source(self, path: Path, raw: bytes, project_id: str) -> dict[str, Any] | None:
         try:
@@ -341,6 +346,20 @@ class VaultRawEvidenceImporter:
             raise FileNotFoundError("Vault root is unavailable")
         candidates = self._candidate_files(project, selected)
         prepared: list[dict[str, Any]] = []
+        ignored_already_bound: list[dict[str, str]] = []
+        existing_bindings: dict[str, str] = {}
+        if self.database_path.is_file():
+            with self._connect(read_only=True) as db:
+                try:
+                    existing_bindings = {
+                        row["source_sha256"]: row["project_id"]
+                        for row in db.execute(
+                            "SELECT source_sha256,project_id FROM raw_evidence_sources"
+                        ).fetchall()
+                    }
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).casefold():
+                        raise
         total_bytes = 0
         for path in candidates:
             size = path.stat().st_size
@@ -353,6 +372,15 @@ class VaultRawEvidenceImporter:
                 raw = stream.read(_MAX_FILE_BYTES + 1)
             if len(raw) > _MAX_FILE_BYTES:
                 raise ValueError("Vault source exceeds the 2 MiB per-file limit")
+            digest = _sha256(raw)
+            bound_project = existing_bindings.get(digest)
+            if bound_project and bound_project != project:
+                ignored_already_bound.append({
+                    "source_sha256": digest,
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "bound_project_id": bound_project,
+                })
+                continue
             parsed = self._parse_source(path, raw, project)
             if parsed is not None:
                 prepared.append(parsed)
@@ -377,7 +405,7 @@ class VaultRawEvidenceImporter:
         inserted_sources = 0
         inserted_messages = 0
         duplicates = 0
-        ignored_other_project: list[dict[str, str]] = []
+        ignored_other_project: list[dict[str, str]] = list(ignored_already_bound)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             # Preflight the entire batch before its first write. A source already
@@ -392,11 +420,13 @@ class VaultRawEvidenceImporter:
                 if existing:
                     source_states[source["source_sha256"]] = existing["project_id"]
                     if existing["project_id"] != project:
-                        ignored_other_project.append({
+                        ignored = {
                             "source_sha256": source["source_sha256"],
                             "archive_relpath": source["archive_relpath"],
                             "bound_project_id": existing["project_id"],
-                        })
+                        }
+                        if ignored not in ignored_other_project:
+                            ignored_other_project.append(ignored)
             for source in prepared:
                 existing_project = source_states.get(source["source_sha256"])
                 if existing_project and existing_project != project:
@@ -432,7 +462,7 @@ class VaultRawEvidenceImporter:
         return {
             "status": "completed",
             "project_id": project,
-            "sources_seen": len(prepared),
+            "sources_seen": len(prepared) + len(ignored_already_bound),
             "sources_imported": inserted_sources,
             "sources_duplicate": duplicates,
             "sources_ignored_already_bound": len(ignored_other_project),
