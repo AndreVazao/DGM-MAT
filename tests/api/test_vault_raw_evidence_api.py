@@ -101,3 +101,19 @@ def test_shared_pool_inventory_route_requires_operator_scope():
     with pytest.raises(Exception) as error:
         conversation_archive_api.list_vault_raw_pool_sources(request)
     assert getattr(error.value, "status_code", None) == 403
+
+
+def test_import_request_rejects_non_sha256_pool_selectors():
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="alpha",
+            selected_pool_source_sha256=["not-a-sha256"],
+        )
+
+
+def test_import_request_rejects_duplicate_pool_selectors():
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="alpha",
+            selected_pool_source_sha256=["a" * 64, "A" * 64],
+        )
