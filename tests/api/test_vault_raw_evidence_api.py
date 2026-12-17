@@ -1,0 +1,158 @@
+from types import SimpleNamespace
+
+import pytest
+
+from core.api import conversation_archive_api
+from core.api.security_policy import SecurityScope, classify_route
+
+
+def _operator_request():
+    return SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "test-session",
+        "subject": "operator",
+        "scopes": ["operator"],
+    }))
+
+
+def test_raw_vault_routes_are_operator_only():
+    assert classify_route("/runtime/conversations/vault/raw-import", ("POST",)).scope is SecurityScope.OPERATOR
+    assert classify_route("/runtime/conversations/vault/raw-search", ("GET",)).scope is SecurityScope.OPERATOR
+
+
+def test_import_endpoint_requires_operator_scope():
+    request = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "read-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="project/one"),
+            request,
+        )
+    assert getattr(error.value, "status_code", None) == 403
+
+
+def test_import_endpoint_passes_explicit_project_without_inference(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def import_project(self, project_id, *, selected_pool_source_sha256):
+            captured["project_id"] = project_id
+            captured["selected_pool_source_sha256"] = selected_pool_source_sha256
+            return {"status": "completed", "project_id": project_id}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.import_vault_raw_evidence(
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="Project/One",
+            selected_pool_source_sha256=["a" * 64],
+        ),
+        _operator_request(),
+    )
+    assert captured["project_id"] == "Project/One"
+    assert captured["selected_pool_source_sha256"] == ["a" * 64]
+    assert result["project_id"] == "Project/One"
+
+
+def test_search_endpoint_passes_explicit_project_and_query(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def search(self, **kwargs):
+            captured.update(kwargs)
+            return {"status": "no_results", "project_id": kwargs["project_id"]}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.search_vault_raw_evidence(
+        _operator_request(), project_id="project/one", q="original source", limit=12,
+    )
+    assert captured == {
+        "project_id": "project/one", "query": "original source", "limit": 12,
+    }
+    assert result["project_id"] == "project/one"
+
+
+def test_shared_pool_inventory_is_operator_only_and_read_only(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def list_pool_sources(self):
+            captured["called"] = True
+            return {"read_only": True, "items": [{"source_sha256": "a" * 64}]}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.list_vault_raw_pool_sources(_operator_request())
+    assert captured["called"] is True
+    assert result["read_only"] is True
+
+
+def test_shared_pool_inventory_route_requires_operator_scope():
+    assert classify_route(
+        "/runtime/conversations/vault/raw-pool", ("GET",)
+    ).scope is SecurityScope.OPERATOR
+    request = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "read-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.list_vault_raw_pool_sources(request)
+    assert getattr(error.value, "status_code", None) == 403
+
+
+def test_import_request_rejects_non_sha256_pool_selectors():
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="alpha",
+            selected_pool_source_sha256=["not-a-sha256"],
+        )
+
+
+def test_import_request_rejects_duplicate_pool_selectors():
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="alpha",
+            selected_pool_source_sha256=["a" * 64, "A" * 64],
+        )
+
+
+def test_import_endpoint_maps_invalid_source_to_422(monkeypatch):
+    class FakeImporter:
+        def import_project(self, project_id, *, selected_pool_source_sha256):
+            raise ValueError("Vault source is not valid UTF-8 JSON")
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="alpha"),
+            _operator_request(),
+        )
+    assert getattr(error.value, "status_code", None) == 422
+
+
+def test_import_endpoint_maps_explicit_assignment_conflict_to_409(monkeypatch):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultProjectAssignmentConflict
+
+    class FakeImporter:
+        def import_project(self, project_id, *, selected_pool_source_sha256):
+            raise VaultProjectAssignmentConflict("source explicitly belongs to beta")
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="alpha"),
+            _operator_request(),
+        )
+    assert getattr(error.value, "status_code", None) == 409

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+import re
+import sqlite3
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.api.repository_learning_api import repository_learning_service
 from core.conversation_intelligence.telescope_archive_importer import TelescopeArchiveImporter
@@ -23,3 +27,87 @@ def import_telescope_conversations():
         return telescope_archive_importer.import_latest(repositories=repositories)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+class VaultRawImportRequest(BaseModel):
+    project_id: str = Field(min_length=2, max_length=128)
+    selected_pool_source_sha256: list[str] = Field(default_factory=list, max_length=100)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("selected_pool_source_sha256")
+    @classmethod
+    def validate_pool_source_selection(cls, values: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in values):
+            raise ValueError("Selected shared-pool source identifiers must be SHA-256 hex digests")
+        if len({value.casefold() for value in values}) != len(values):
+            raise ValueError("Duplicate shared-pool source selections are not allowed")
+        return values
+
+
+def _require_vault_operator(request: Request) -> None:
+    principal = getattr(request.state, "dgm_principal", {}) or {}
+    if not isinstance(principal, dict):
+        raise HTTPException(status_code=403, detail="Authenticated operator scope is required.")
+    scopes = set(principal.get("scopes") or ())
+    if not principal.get("session_id") or "operator" not in scopes:
+        raise HTTPException(status_code=403, detail="Authenticated operator scope is required.")
+
+
+@router.post("/vault/raw-import")
+def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
+    """Import raw Vault messages as unclassified, project-bound source evidence."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.project_memory_search import canonical_project_id
+    from core.conversation_intelligence.vault_raw_evidence_importer import (
+        VaultProjectAssignmentConflict,
+        VaultRawEvidenceImporter,
+    )
+    try:
+        canonical_project_id(payload.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        return VaultRawEvidenceImporter().import_project(
+            payload.project_id,
+            selected_pool_source_sha256=payload.selected_pool_source_sha256,
+        )
+    except VaultProjectAssignmentConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Vault root or selected archive is unavailable.") from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault read/write failed.") from exc
+
+
+@router.get("/vault/raw-pool")
+def list_vault_raw_pool_sources(request: Request):
+    """List bounded shared-pool source digests; importing still requires explicit selection."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().list_pool_sources()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault pool inventory is unavailable.") from exc
+
+
+@router.get("/vault/raw-search")
+def search_vault_raw_evidence(
+    request: Request,
+    project_id: str = Query(..., min_length=2, max_length=128),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Read-only lexical search over raw source messages bound to one explicit project."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().search(project_id=project_id, query=q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault search store is unavailable.") from exc

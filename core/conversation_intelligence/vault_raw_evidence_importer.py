@@ -1,0 +1,557 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from core.conversation_intelligence.project_memory_search import canonical_project_id
+from core.vault import VaultCatalog
+
+_TOKEN = re.compile(r"[^\W_][\w.-]{0,63}", re.UNICODE)
+_SUPPORTED_SCHEMAS = {
+    "dgm-mat.vault-conversation.v1",
+    "dgm-mat.chrome-conversation-capture.v1",
+}
+_MAX_FILES = 100
+_MAX_FILE_BYTES = 2 * 1024 * 1024
+_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_MESSAGES = 5000
+_MAX_MESSAGE_CHARS = 100_000
+_MAX_TOTAL_TEXT_CHARS = 10_000_000
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _validated_timestamp(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 128:
+        raise ValueError("Vault message timestamp is invalid")
+    return value
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+class VaultProjectAssignmentConflict(ValueError):
+    """The source explicitly belongs to a different project."""
+
+
+class VaultRawEvidenceImporter:
+    """Import immutable Vault messages as source evidence, never as typed knowledge."""
+
+    def __init__(self, vault_root: str | Path | None = None) -> None:
+        configured = vault_root or os.environ.get("DGM_VAULT_PATH") or VaultCatalog.default_root()
+        self.root = Path(configured).expanduser().resolve()
+        self.database_path = self.root / "runtime" / "raw_evidence.sqlite3"
+
+    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        runtime_dir = self.database_path.parent
+        if runtime_dir.is_symlink() or self.database_path.is_symlink():
+            raise ValueError("Vault raw evidence store must not be a symlink")
+        if runtime_dir.exists():
+            try:
+                runtime_dir.resolve().relative_to(self.root)
+            except ValueError as exc:
+                raise ValueError("Vault raw evidence store escapes the Vault root") from exc
+        if read_only:
+            if not self.database_path.is_file():
+                raise FileNotFoundError(self.database_path)
+            uri = self.database_path.resolve().as_uri() + "?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=10)
+        else:
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(str(self.database_path), timeout=20)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS raw_evidence_sources (
+                    source_sha256 TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    archive_relpath TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    conversation_count INTEGER NOT NULL,
+                    message_count INTEGER NOT NULL,
+                    imported_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_raw_evidence_sources_project
+                    ON raw_evidence_sources(project_id, imported_at);
+                CREATE TABLE IF NOT EXISTS raw_source_messages (
+                    project_id TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    message_text TEXT NOT NULL,
+                    timestamp TEXT,
+                    provenance_json TEXT NOT NULL,
+                    search_text TEXT NOT NULL,
+                    PRIMARY KEY(source_sha256, conversation_id, message_id),
+                    FOREIGN KEY(source_sha256) REFERENCES raw_evidence_sources(source_sha256)
+                );
+                CREATE INDEX IF NOT EXISTS ix_raw_source_messages_project
+                    ON raw_source_messages(project_id, conversation_id, sequence);
+            """)
+
+    @staticmethod
+    def _safe_project_folder(project_id: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9._-]+", "-", project_id).strip(".-_").lower()
+
+    def _walk_json_files(self, folder: Path) -> list[Path]:
+        candidates: list[Path] = []
+        if not folder.exists() or folder.is_symlink():
+            return candidates
+        root_resolved = self.root.resolve()
+        for current, dirs, files in os.walk(folder, followlinks=False):
+            current_path = Path(current)
+            dirs[:] = sorted(name for name in dirs if not (current_path / name).is_symlink())
+            for name in sorted(files):
+                item = current_path / name
+                if item.suffix.casefold() != ".json" or item.is_symlink():
+                    continue
+                try:
+                    mode = item.lstat().st_mode
+                except OSError:
+                    continue
+                if not stat.S_ISREG(mode):
+                    continue
+                resolved = item.resolve()
+                try:
+                    resolved.relative_to(root_resolved)
+                except ValueError:
+                    continue
+                candidates.append(resolved)
+                if len(candidates) > _MAX_FILES:
+                    raise ValueError("Vault raw import exceeds the 100-file batch limit")
+        return sorted(set(candidates), key=lambda path: str(path).casefold())
+
+    def _project_candidate_files(self, project_id: str) -> list[Path]:
+        folder = self.root / "projects" / self._safe_project_folder(project_id) / "conversations"
+        return self._walk_json_files(folder)
+
+    def _pool_folders(self) -> tuple[Path, Path]:
+        return (
+            self.root / "providers" / "browser-captures",
+            self.root / "providers" / "chrome-imports",
+        )
+
+    def list_pool_sources(self) -> dict[str, Any]:
+        """List bounded shared-pool source digests for explicit operator selection."""
+        sources: list[dict[str, Any]] = []
+        skipped_oversized: list[dict[str, Any]] = []
+        total_bytes = 0
+        for folder in self._pool_folders():
+            for path in self._walk_json_files(folder):
+                size = path.stat().st_size
+                if size > _MAX_FILE_BYTES:
+                    # Never silently hide pool material from the operator:
+                    # oversized sources are not selectable, but are reported.
+                    skipped_oversized.append({
+                        "archive_relpath": path.relative_to(self.root).as_posix(),
+                        "size_bytes": size,
+                        "reason": "exceeds_2mib_per_file_limit",
+                    })
+                    continue
+                total_bytes += size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise ValueError("Vault pool inventory exceeds the 16 MiB aggregate file limit")
+                with path.open("rb") as stream:
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    skipped_oversized.append({
+                        "archive_relpath": path.relative_to(self.root).as_posix(),
+                        "size_bytes": len(raw),
+                        "reason": "exceeds_2mib_per_file_limit",
+                    })
+                    continue
+                sources.append({
+                    "source_sha256": _sha256(raw),
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "size_bytes": len(raw),
+                })
+                if len(sources) > _MAX_FILES:
+                    raise ValueError("Vault pool inventory exceeds the 100-file batch limit")
+        # A digest is the selection identity; repeated copies appear once.
+        unique = {item["source_sha256"]: item for item in sources}
+        return {
+            "status": "ok",
+            "source": "local_vault_shared_pool",
+            "read_only": True,
+            "count": len(unique),
+            "items": sorted(unique.values(), key=lambda item: item["archive_relpath"].casefold()),
+            "sources_skipped_oversized": len(skipped_oversized),
+            "skipped_oversized": sorted(
+                skipped_oversized, key=lambda item: item["archive_relpath"].casefold()
+            ),
+        }
+
+    def _candidate_files(self, project_id: str, selected_pool_source_sha256: list[str]) -> list[Path]:
+        selected = set(selected_pool_source_sha256)
+        candidates = self._project_candidate_files(project_id)
+        if not selected:
+            return candidates
+        pool_candidates: list[Path] = []
+        found: set[str] = set()
+        total_bytes = 0
+        for folder in self._pool_folders():
+            for path in self._walk_json_files(folder):
+                size = path.stat().st_size
+                if size > _MAX_FILE_BYTES:
+                    continue
+                total_bytes += size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise ValueError("Vault pool selection exceeds the 16 MiB aggregate file limit")
+                with path.open("rb") as stream:
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    continue
+                digest = _sha256(raw)
+                if digest in selected:
+                    found.add(digest)
+                    pool_candidates.append(path)
+        missing = selected - found
+        if missing:
+            raise ValueError("One or more explicitly selected shared-pool source SHA-256 values were not found")
+        combined = sorted(set(candidates + pool_candidates), key=lambda path: str(path).casefold())
+        if len(combined) > _MAX_FILES:
+            raise ValueError("Vault raw import exceeds the 100-file batch limit")
+        return combined
+
+    def _parse_source(self, path: Path, raw: bytes, project_id: str) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Vault source is not valid UTF-8 JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Vault source root must be an object")
+        if payload.get("schema") not in _SUPPORTED_SCHEMAS:
+            return None
+        relative = path.relative_to(self.root).as_posix()
+        parts = Path(relative).parts
+        expected_folder = re.sub(r"[^a-zA-Z0-9._-]+", "-", project_id).strip(".-_").lower()
+        if len(parts) >= 3 and parts[0] == "projects" and parts[1] != expected_folder:
+            raise VaultProjectAssignmentConflict("Vault source belongs to a different project; no records were written")
+
+        if payload["schema"] == "dgm-mat.vault-conversation.v1":
+            conversations = [payload]
+        else:
+            conversations = payload.get("conversations")
+            if not isinstance(conversations, list):
+                raise ValueError("Chrome capture conversations must be a list")
+
+        # Never contradict an explicit project assignment recorded in the
+        # source itself; suggested/unassigned metadata is not trusted either.
+        assignment = payload.get("project_assignment")
+        declared = []
+        if isinstance(assignment, dict) and assignment.get("status") == "explicit":
+            declared.append(assignment.get("project_id"))
+        if payload.get("project_id") is not None:
+            declared.append(payload.get("project_id"))
+        for value in declared:
+            if not isinstance(value, str) or canonical_project_id(value) != project_id:
+                raise VaultProjectAssignmentConflict("Vault source is explicitly assigned to a different project; no records were written")
+        provider_default = payload.get("provider")
+        if provider_default is not None and (not isinstance(provider_default, str) or len(provider_default) > 100):
+            raise ValueError("Vault provider is missing or invalid")
+        parsed_messages: list[dict[str, Any]] = []
+        conversation_ids: set[str] = set()
+        seen_message_keys: set[tuple[str, str]] = set()
+        total_chars = 0
+        for conversation in conversations:
+            if not isinstance(conversation, dict):
+                raise ValueError("Vault conversation entry must be an object")
+            conversation_id = conversation.get("conversation_id") or conversation.get("id")
+            provider = conversation.get("provider") or provider_default
+            messages = conversation.get("messages")
+            if not isinstance(conversation_id, str) or not conversation_id.strip() or len(conversation_id) > 500:
+                raise ValueError("Vault conversation id is missing or invalid")
+            if not isinstance(provider, str) or not provider.strip() or len(provider) > 100:
+                raise ValueError("Vault provider is missing or invalid")
+            if not isinstance(messages, list):
+                raise ValueError("Vault conversation messages must be a list")
+            conversation_ids.add(conversation_id)
+            seen_ids: set[str] = set()
+            for index, message in enumerate(messages):
+                if not isinstance(message, dict):
+                    raise ValueError("Vault message must be an object")
+                message_id = message.get("message_id") or message.get("id") or str(index)
+                author = message.get("author") or message.get("role") or "unknown"
+                body = message.get("content")
+                if not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 500:
+                    raise ValueError("Vault message id is missing or invalid")
+                if message_id in seen_ids or (conversation_id, message_id) in seen_message_keys:
+                    raise ValueError("Vault conversation contains duplicate message ids")
+                seen_message_keys.add((conversation_id, message_id))
+                if not isinstance(author, str) or not author.strip() or len(author) > 100:
+                    raise ValueError("Vault message author is missing or invalid")
+                if not isinstance(body, str) or len(body) > _MAX_MESSAGE_CHARS:
+                    raise ValueError("Vault message text is missing or exceeds the per-message limit")
+                seen_ids.add(message_id)
+                total_chars += len(body)
+                if total_chars > _MAX_TOTAL_TEXT_CHARS:
+                    raise ValueError("Vault source exceeds the aggregate text limit")
+                sequence = message.get("sequence", index)
+                if type(sequence) is not int or not 0 <= sequence <= 100_000:
+                    sequence = index
+                parsed_messages.append({
+                    "project_id": project_id,
+                    "source_sha256": _sha256(raw),
+                    "conversation_id": conversation_id,
+                    "message_id": message_id,
+                    "sequence": sequence,
+                    "provider": provider.strip().casefold(),
+                    "author": author,
+                    "message_text": body,
+                    "timestamp": _validated_timestamp(message.get("timestamp")),
+                    "provenance": {
+                        "source_kind": "vault_raw_archive",
+                        "archive_relpath": relative,
+                        "source_sha256": _sha256(raw),
+                        "schema": payload["schema"],
+                        "provider": provider.strip().casefold(),
+                        "conversation_id": conversation_id,
+                        "message_id": message_id,
+                        "sequence": sequence,
+                        "author": author,
+                    },
+                    "search_text": body.casefold(),
+                })
+                if len(parsed_messages) > _MAX_MESSAGES:
+                    raise ValueError("Vault import exceeds the 5000-message batch limit")
+
+        return {
+            "source_sha256": _sha256(raw),
+            "project_id": project_id,
+            "archive_relpath": relative,
+            "provider": str(provider_default or "mixed").casefold(),
+            "conversation_count": len(conversation_ids),
+            "messages": parsed_messages,
+        }
+
+    def import_project(
+        self,
+        project_id: str,
+        *,
+        selected_pool_source_sha256: list[str] | None = None,
+    ) -> dict[str, Any]:
+        project = canonical_project_id(project_id)
+        selected = selected_pool_source_sha256 or []
+        if not isinstance(selected, list) or len(selected) > _MAX_FILES:
+            raise ValueError("At most 100 shared-pool sources may be selected")
+        if any(not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in selected):
+            raise ValueError("Selected shared-pool source identifiers must be SHA-256 hex digests")
+        if len(set(value.casefold() for value in selected)) != len(selected):
+            raise ValueError("Duplicate shared-pool source selections are not allowed")
+        selected = [value.casefold() for value in selected]
+        if not self.root.is_dir():
+            raise FileNotFoundError("Vault root is unavailable")
+        candidates = self._candidate_files(project, selected)
+        prepared: list[dict[str, Any]] = []
+        skipped_unsupported_by_sha: dict[str, dict[str, str]] = {}
+        ignored_already_bound_by_sha: dict[str, dict[str, str]] = {}
+        existing_bindings: dict[str, str] = {}
+        if self.database_path.is_file():
+            with self._connect(read_only=True) as db:
+                try:
+                    existing_bindings = {
+                        row["source_sha256"]: row["project_id"]
+                        for row in db.execute(
+                            "SELECT source_sha256,project_id FROM raw_evidence_sources"
+                        ).fetchall()
+                    }
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).casefold():
+                        raise
+        total_bytes = 0
+        for path in candidates:
+            size = path.stat().st_size
+            if size > _MAX_FILE_BYTES:
+                raise ValueError("Vault source exceeds the 2 MiB per-file limit")
+            total_bytes += size
+            if total_bytes > _MAX_TOTAL_BYTES:
+                raise ValueError("Vault import exceeds the 16 MiB aggregate file limit")
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_FILE_BYTES + 1)
+            if len(raw) > _MAX_FILE_BYTES:
+                raise ValueError("Vault source exceeds the 2 MiB per-file limit")
+            digest = _sha256(raw)
+            bound_project = existing_bindings.get(digest)
+            if bound_project and bound_project != project:
+                ignored_already_bound_by_sha.setdefault(digest, {
+                    "source_sha256": digest,
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "bound_project_id": bound_project,
+                })
+                continue
+            parsed = self._parse_source(path, raw, project)
+            if parsed is not None:
+                prepared.append(parsed)
+            else:
+                # Unsupported schema: report instead of a silent zero import.
+                skipped_unsupported_by_sha.setdefault(digest, {
+                    "source_sha256": digest,
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "reason": "unsupported_schema",
+                })
+
+        ignored_already_bound = list(ignored_already_bound_by_sha.values())
+
+        # The same immutable file may have been copied into more than one Vault
+        # source folder. Collapse those copies before the transaction.
+        unique_sources: dict[str, dict[str, Any]] = {}
+        for source in prepared:
+            unique_sources.setdefault(source["source_sha256"], source)
+        prepared = list(unique_sources.values())
+        batch_message_count = sum(len(source["messages"]) for source in prepared)
+        batch_text_chars = sum(
+            len(message["message_text"])
+            for source in prepared for message in source["messages"]
+        )
+        if batch_message_count > _MAX_MESSAGES:
+            raise ValueError("Vault import exceeds the 5000-message batch limit")
+        if batch_text_chars > _MAX_TOTAL_TEXT_CHARS:
+            raise ValueError("Vault import exceeds the 10,000,000-character batch limit")
+
+        self._ensure_schema()
+        inserted_sources = 0
+        inserted_messages = 0
+        duplicates = 0
+        ignored_other_project: list[dict[str, str]] = list(ignored_already_bound)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Preflight the entire batch before its first write. A source already
+            # assigned elsewhere is reported and skipped, never allowed to poison
+            # otherwise valid project-local imports.
+            source_states: dict[str, str] = {}
+            for source in prepared:
+                existing = db.execute(
+                    "SELECT project_id FROM raw_evidence_sources WHERE source_sha256=?",
+                    (source["source_sha256"],),
+                ).fetchone()
+                if existing:
+                    source_states[source["source_sha256"]] = existing["project_id"]
+                    if existing["project_id"] != project:
+                        ignored = {
+                            "source_sha256": source["source_sha256"],
+                            "archive_relpath": source["archive_relpath"],
+                            "bound_project_id": existing["project_id"],
+                        }
+                        if ignored not in ignored_other_project:
+                            ignored_other_project.append(ignored)
+            for source in prepared:
+                existing_project = source_states.get(source["source_sha256"])
+                if existing_project and existing_project != project:
+                    continue
+                if existing_project == project:
+                    duplicates += 1
+                    continue
+                db.execute("""
+                    INSERT INTO raw_evidence_sources(
+                        source_sha256,project_id,archive_relpath,provider,
+                        conversation_count,message_count,imported_at
+                    ) VALUES(?,?,?,?,?,?,?)
+                """, (
+                    source["source_sha256"], project, source["archive_relpath"],
+                    source["provider"], source["conversation_count"],
+                    len(source["messages"]), _now(),
+                ))
+                for message in source["messages"]:
+                    db.execute("""
+                        INSERT INTO raw_source_messages(
+                            project_id,source_sha256,conversation_id,message_id,sequence,
+                            provider,author,message_text,timestamp,provenance_json,search_text
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        project, source["source_sha256"], message["conversation_id"],
+                        message["message_id"], message["sequence"], message["provider"],
+                        message["author"], message["message_text"], message["timestamp"],
+                        _json(message["provenance"]), message["search_text"],
+                    ))
+                    inserted_messages += 1
+                inserted_sources += 1
+
+        return {
+            "status": "completed",
+            "project_id": project,
+            "sources_seen": len(prepared) + len(ignored_already_bound) + len(skipped_unsupported_by_sha),
+            "sources_imported": inserted_sources,
+            "sources_duplicate": duplicates,
+            "sources_ignored_already_bound": len(ignored_other_project),
+            "ignored_already_bound": ignored_other_project,
+            "sources_skipped_unsupported": len(skipped_unsupported_by_sha),
+            "skipped_unsupported": list(skipped_unsupported_by_sha.values()),
+            "messages_imported": inserted_messages,
+            "classification": "raw_source_evidence",
+            "promoted_to_intent_proposal_decision": 0,
+            "verified_facts_created": 0,
+            "provider_contacted": False,
+        }
+
+    def search(self, *, project_id: str, query: str, limit: int = 20) -> dict[str, Any]:
+        project = canonical_project_id(project_id)
+        if type(query) is not str or len(query) > 200:
+            raise ValueError("query must be at most 200 characters")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be between 1 and 50")
+        tokens = list(dict.fromkeys(token.casefold() for token in _TOKEN.findall(query)))[:12]
+        if not tokens:
+            return {"status": "empty_query", "project_id": project, "items": [], "count": 0}
+        if not self.database_path.is_file():
+            return {"status": "index_unavailable", "project_id": project, "items": [], "count": 0}
+        with self._connect(read_only=True) as db:
+            rows = db.execute(
+                "SELECT project_id,source_sha256,conversation_id,message_id,sequence,provider,author,"
+                "message_text,timestamp,provenance_json FROM raw_source_messages "
+                "WHERE project_id=? AND (" + " OR ".join(
+                    "instr(search_text, ?) > 0" for _ in tokens
+                ) + ") ORDER BY conversation_id,sequence LIMIT ?",
+                (project, *tokens, limit),
+            ).fetchall()
+        items = []
+        for row in rows:
+            provenance = json.loads(row["provenance_json"])
+            items.append({
+                "record_type": "raw_source_evidence",
+                "classification": "unclassified",
+                "verified_fact": False,
+                "project_id": project,
+                "source_sha256": row["source_sha256"],
+                "conversation_id": row["conversation_id"],
+                "message_id": row["message_id"],
+                "sequence": row["sequence"],
+                "provider": row["provider"],
+                "author": row["author"],
+                "text": row["message_text"],
+                "timestamp": row["timestamp"],
+                "provenance": provenance,
+            })
+        return {
+            "status": "ok" if items else "no_results",
+            "project_id": project,
+            "query": query,
+            "count": len(items),
+            "items": items,
+            "source": "local_vault_raw_evidence",
+            "read_only": True,
+            "provider_contacted": False,
+        }
