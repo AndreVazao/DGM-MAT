@@ -156,6 +156,7 @@ class UnifiedProjectMemorySearch:
                             classification_resolution_complete = False
                         elif classified_status not in {"ok", "no_results"}:
                             raw_status = "unavailable"
+                            classification_resolution_complete = False
                         for entry in classified.get("items", []):
                             matched = self._matches(entry.get("text", ""), tokens)
                             if not matched:
