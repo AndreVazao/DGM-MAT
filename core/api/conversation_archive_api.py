@@ -59,7 +59,10 @@ def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
     """Import raw Vault messages as unclassified, project-bound source evidence."""
     _require_vault_operator(request)
     from core.conversation_intelligence.project_memory_search import canonical_project_id
-    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    from core.conversation_intelligence.vault_raw_evidence_importer import (
+        VaultProjectAssignmentConflict,
+        VaultRawEvidenceImporter,
+    )
     try:
         canonical_project_id(payload.project_id)
     except ValueError as exc:
@@ -69,8 +72,10 @@ def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
             payload.project_id,
             selected_pool_source_sha256=payload.selected_pool_source_sha256,
         )
-    except ValueError as exc:
+    except VaultProjectAssignmentConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Vault root or selected archive is unavailable.") from exc
     except (OSError, sqlite3.Error) as exc:
