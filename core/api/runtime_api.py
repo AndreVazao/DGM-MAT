@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime
 from uuid import uuid4
@@ -1191,3 +1192,39 @@ def request_runtime_shutdown_endpoint(request: Request):
         "service": "dgm-mat",
         "provider_contacted": False,
     }
+
+
+class ChatGPTExportRawImportRequest(BaseModel):
+    project_id: str = Field(min_length=2, max_length=128)
+    source_path: str = Field(min_length=1, max_length=4096)
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("project_id")
+    @classmethod
+    def validate_explicit_project_id(cls, value: str) -> str:
+        from core.conversation_intelligence.project_memory_search import canonical_project_id
+        return canonical_project_id(value)
+
+
+@router.post("/conversations/chatgpt-export/raw-import")
+def import_chatgpt_export_raw_evidence(payload: ChatGPTExportRawImportRequest, request: Request):
+    """Import one operator-selected allowlisted ChatGPT export as raw project evidence."""
+    from core.conversation_intelligence.chatgpt_export_raw_evidence_importer import (
+        ChatGPTExportRawEvidenceImporter, ChatGPTExportRawImportConflict,
+    )
+    principal = getattr(request.state, "dgm_principal", {}) or {}
+    if "operator" not in principal.get("scopes", []):
+        raise HTTPException(status_code=403, detail="Authenticated OPERATOR scope is required")
+    try:
+        return ChatGPTExportRawEvidenceImporter().import_file(
+            source_path=payload.source_path, project_id=payload.project_id,
+            operator_subject=str(principal.get("subject") or ""),
+        )
+    except ChatGPTExportRawImportConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
