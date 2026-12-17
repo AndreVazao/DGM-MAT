@@ -109,43 +109,107 @@ class VaultRawEvidenceImporter:
                     ON raw_source_messages(project_id, conversation_id, sequence);
             """)
 
-    def _candidate_files(self) -> list[Path]:
-        project_folder = re.sub(r"[^a-zA-Z0-9._-]+", "-", self._requested_project_id).strip(".-_").lower()
-        roots = (
-            self.root / "projects" / project_folder / "conversations",
+    @staticmethod
+    def _safe_project_folder(project_id: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9._-]+", "-", project_id).strip(".-_").lower()
+
+    def _walk_json_files(self, folder: Path) -> list[Path]:
+        candidates: list[Path] = []
+        if not folder.exists() or folder.is_symlink():
+            return candidates
+        root_resolved = self.root.resolve()
+        for current, dirs, files in os.walk(folder, followlinks=False):
+            current_path = Path(current)
+            dirs[:] = sorted(name for name in dirs if not (current_path / name).is_symlink())
+            for name in sorted(files):
+                item = current_path / name
+                if item.suffix.casefold() != ".json" or item.is_symlink():
+                    continue
+                try:
+                    mode = item.lstat().st_mode
+                except OSError:
+                    continue
+                if not stat.S_ISREG(mode):
+                    continue
+                resolved = item.resolve()
+                try:
+                    resolved.relative_to(root_resolved)
+                except ValueError:
+                    continue
+                candidates.append(resolved)
+                if len(candidates) > _MAX_FILES:
+                    raise ValueError("Vault raw import exceeds the 100-file batch limit")
+        return sorted(set(candidates), key=lambda path: str(path).casefold())
+
+    def _project_candidate_files(self, project_id: str) -> list[Path]:
+        folder = self.root / "projects" / self._safe_project_folder(project_id) / "conversations"
+        return self._walk_json_files(folder)
+
+    def _pool_folders(self) -> tuple[Path, Path]:
+        return (
             self.root / "providers" / "browser-captures",
             self.root / "providers" / "chrome-imports",
         )
-        candidates: list[Path] = []
-        root_resolved = self.root.resolve()
-        for folder in roots:
-            if not folder.exists() or folder.is_symlink():
-                continue
-            for current, dirs, files in os.walk(folder, followlinks=False):
-                current_path = Path(current)
-                dirs[:] = sorted(
-                    name for name in dirs
-                    if not (current_path / name).is_symlink()
-                )
-                for name in sorted(files):
-                    item = current_path / name
-                    if item.suffix.casefold() != ".json" or item.is_symlink():
-                        continue
-                    try:
-                        mode = item.lstat().st_mode
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(mode):
-                        continue
-                    resolved = item.resolve()
-                    try:
-                        resolved.relative_to(root_resolved)
-                    except ValueError:
-                        continue
-                    candidates.append(resolved)
-                    if len(candidates) > _MAX_FILES:
-                        raise ValueError("Vault raw import exceeds the 100-file batch limit")
-        return sorted(set(candidates), key=lambda path: str(path).casefold())
+
+    def list_pool_sources(self) -> dict[str, Any]:
+        """List bounded shared-pool source digests for explicit operator selection."""
+        sources: list[dict[str, Any]] = []
+        total_bytes = 0
+        for folder in self._pool_folders():
+            for path in self._walk_json_files(folder):
+                size = path.stat().st_size
+                if size > _MAX_FILE_BYTES:
+                    continue
+                total_bytes += size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise ValueError("Vault pool inventory exceeds the 16 MiB aggregate file limit")
+                with path.open("rb") as stream:
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    continue
+                sources.append({
+                    "source_sha256": _sha256(raw),
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "size_bytes": len(raw),
+                })
+        # A digest is the selection identity; repeated copies appear once.
+        unique = {item["source_sha256"]: item for item in sources}
+        return {
+            "status": "ok",
+            "source": "local_vault_shared_pool",
+            "read_only": True,
+            "count": len(unique),
+            "items": sorted(unique.values(), key=lambda item: item["archive_relpath"].casefold()),
+        }
+
+    def _candidate_files(self, project_id: str, selected_pool_source_sha256: list[str]) -> list[Path]:
+        selected = set(selected_pool_source_sha256)
+        candidates = self._project_candidate_files(project_id)
+        if not selected:
+            return candidates
+        pool_candidates: list[Path] = []
+        found: set[str] = set()
+        total_bytes = 0
+        for folder in self._pool_folders():
+            for path in self._walk_json_files(folder):
+                size = path.stat().st_size
+                if size > _MAX_FILE_BYTES:
+                    continue
+                total_bytes += size
+                if total_bytes > _MAX_TOTAL_BYTES:
+                    raise ValueError("Vault pool selection exceeds the 16 MiB aggregate file limit")
+                with path.open("rb") as stream:
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    continue
+                digest = _sha256(raw)
+                if digest in selected:
+                    found.add(digest)
+                    pool_candidates.append(path)
+        missing = selected - found
+        if missing:
+            raise ValueError("One or more explicitly selected shared-pool source SHA-256 values were not found")
+        return sorted(set(candidates + pool_candidates), key=lambda path: str(path).casefold())
 
     def _parse_source(self, path: Path, raw: bytes, project_id: str) -> dict[str, Any] | None:
         try:
@@ -258,12 +322,24 @@ class VaultRawEvidenceImporter:
             "messages": parsed_messages,
         }
 
-    def import_project(self, project_id: str) -> dict[str, Any]:
+    def import_project(
+        self,
+        project_id: str,
+        *,
+        selected_pool_source_sha256: list[str] | None = None,
+    ) -> dict[str, Any]:
         project = canonical_project_id(project_id)
+        selected = selected_pool_source_sha256 or []
+        if not isinstance(selected, list) or len(selected) > _MAX_FILES:
+            raise ValueError("At most 100 shared-pool sources may be selected")
+        if any(not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in selected):
+            raise ValueError("Selected shared-pool source identifiers must be SHA-256 hex digests")
+        if len(set(value.casefold() for value in selected)) != len(selected):
+            raise ValueError("Duplicate shared-pool source selections are not allowed")
+        selected = [value.casefold() for value in selected]
         if not self.root.is_dir():
             raise FileNotFoundError("Vault root is unavailable")
-        self._requested_project_id = project
-        candidates = self._candidate_files()
+        candidates = self._candidate_files(project, selected)
         prepared: list[dict[str, Any]] = []
         total_bytes = 0
         for path in candidates:
@@ -301,22 +377,31 @@ class VaultRawEvidenceImporter:
         inserted_sources = 0
         inserted_messages = 0
         duplicates = 0
+        ignored_other_project: list[dict[str, str]] = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            # Preflight the complete batch before the first write.
+            # Preflight the entire batch before its first write. A source already
+            # assigned elsewhere is reported and skipped, never allowed to poison
+            # otherwise valid project-local imports.
+            source_states: dict[str, str] = {}
             for source in prepared:
                 existing = db.execute(
                     "SELECT project_id FROM raw_evidence_sources WHERE source_sha256=?",
                     (source["source_sha256"],),
                 ).fetchone()
-                if existing and existing["project_id"] != project:
-                    raise ValueError("Source is already bound to another project; no records were written")
-            for source in prepared:
-                existing = db.execute(
-                    "SELECT 1 FROM raw_evidence_sources WHERE source_sha256=?",
-                    (source["source_sha256"],),
-                ).fetchone()
                 if existing:
+                    source_states[source["source_sha256"]] = existing["project_id"]
+                    if existing["project_id"] != project:
+                        ignored_other_project.append({
+                            "source_sha256": source["source_sha256"],
+                            "archive_relpath": source["archive_relpath"],
+                            "bound_project_id": existing["project_id"],
+                        })
+            for source in prepared:
+                existing_project = source_states.get(source["source_sha256"])
+                if existing_project and existing_project != project:
+                    continue
+                if existing_project == project:
                     duplicates += 1
                     continue
                 db.execute("""
@@ -350,6 +435,8 @@ class VaultRawEvidenceImporter:
             "sources_seen": len(prepared),
             "sources_imported": inserted_sources,
             "sources_duplicate": duplicates,
+            "sources_ignored_already_bound": len(ignored_other_project),
+            "ignored_already_bound": ignored_other_project,
             "messages_imported": inserted_messages,
             "classification": "raw_source_evidence",
             "promoted_to_intent_proposal_decision": 0,
