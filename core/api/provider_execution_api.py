@@ -253,4 +253,5 @@ async def execute_approved_provider_request(
         "provider_id": result.provider_id,
         "response": result.response,
         "elapsed_ms": result.elapsed_ms,
+        "provenance": result.provenance,
     }
