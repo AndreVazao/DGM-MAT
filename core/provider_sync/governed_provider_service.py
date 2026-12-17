@@ -10,6 +10,12 @@ from typing import Any, Dict, List, Optional
 
 from core.provider_sync.provider_request_policy import ProviderRequestPolicy
 from core.provider_sync.durable_provider_approval_store import DurableProviderApprovalStore
+from core.providers.local.ollama_adapter import (
+    OllamaModelNotFoundError,
+    OllamaResponseTooLargeError,
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+)
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,14 @@ class GovernedProviderService:
                 provenance = None
         except asyncio.TimeoutError:
             return denied("provider_timeout")
+        except OllamaModelNotFoundError:
+            return denied("provider_model_not_found")
+        except OllamaTimeoutError:
+            return denied("provider_timeout")
+        except OllamaResponseTooLargeError:
+            return denied("provider_response_too_large")
+        except OllamaUnavailableError:
+            return denied("provider_unavailable")
         except Exception:
             return denied("provider_execution_error")
 
