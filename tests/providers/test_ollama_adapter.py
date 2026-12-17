@@ -20,6 +20,7 @@ class _OllamaHandler(BaseHTTPRequestHandler):
     models = ["qwen2.5:1.5b"]
     delay_chat = 0.0
     oversized_chat = False
+    slow_drip_tags = False
 
     def log_message(self, *_args):
         return
@@ -36,7 +37,20 @@ class _OllamaHandler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if self.path == "/api/tags":
+        if self.path == "/api/tags" and self.slow_drip_tags:
+            body = json.dumps({"models": [{"name": name} for name in self.models]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for index in range(0, len(body), 4):
+                try:
+                    self.wfile.write(body[index:index + 4])
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                time.sleep(0.12)
+        elif self.path == "/api/tags":
             self._send({"models": [{"name": name} for name in self.models]})
         else:
             self._send({"error": "not found"}, 404)
@@ -63,7 +77,8 @@ def _server():
     handler = type(
         "ConfiguredOllamaHandler",
         (_OllamaHandler,),
-        {"models": list(_OllamaHandler.models), "delay_chat": 0.0, "oversized_chat": False},
+        {"models": list(_OllamaHandler.models), "delay_chat": 0.0, "oversized_chat": False,
+         "slow_drip_tags": False},
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -121,6 +136,12 @@ def test_absent_local_server_is_unavailable_not_placeholder():
         "http://user@127.0.0.1:11434",
         "http://127.0.0.1:11434/api",
         "http://192.168.1.20:11434",
+        "http://127.0.0.1:0",
+        "http://2130706433:11434",
+        "http://0x7f000001:11434",
+        "http://localhost.:11434",
+        "http://sub.localhost:11434",
+        "http://[::ffff:127.0.0.1]:11434",
     ],
 )
 def test_non_loopback_or_ambiguous_hosts_are_rejected(host):
@@ -186,3 +207,40 @@ def test_health_never_claims_available_for_unconfigured_provider():
     assert result["available"] is False
     assert result["error_code"] == "OLLAMA_NOT_CONFIGURED"
     assert provider.health_metrics["last_check"] == 0
+
+
+def test_health_timeout_bounds_total_slow_drip_response():
+    with _server() as (url, handler):
+        handler.slow_drip_tags = True
+        provider = _provider(url, health_timeout_seconds=0.3)
+        started = time.monotonic()
+        health = provider.check_health()
+        elapsed = time.monotonic() - started
+    assert health["available"] is False
+    assert health["error_code"] == "OLLAMA_TIMEOUT"
+    assert elapsed < 1.0
+
+
+def test_persisted_config_cannot_replace_explicit_host_or_model():
+    with _server() as (url, _handler):
+        provider = _provider(url)
+        provider.config.update({"base_url": url, "model": "different-model"})
+        assert provider.validate_loaded_config() is False
+        provider.config.update({"base_url": "http://127.0.0.1:9", "model": "qwen2.5:1.5b"})
+        assert provider.validate_loaded_config() is False
+        provider.config.update({
+            "base_url": url, "model": "qwen2.5:1.5b",
+            "request_timeout_seconds": 9999,
+        })
+        assert provider.validate_loaded_config() is False
+        provider.config.update({"request_timeout_seconds": 20.0})
+        assert provider.validate_loaded_config() is True
+        assert provider.config["model"] == "qwen2.5:1.5b"
+
+
+def test_persisted_config_cannot_configure_unconfigured_provider(monkeypatch):
+    monkeypatch.delenv("DGM_OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("DGM_OLLAMA_MODEL", raising=False)
+    provider = OllamaProvider()
+    provider.config.update({"base_url": "http://127.0.0.1:11434", "model": "qwen2.5:1.5b"})
+    assert provider.validate_loaded_config() is False

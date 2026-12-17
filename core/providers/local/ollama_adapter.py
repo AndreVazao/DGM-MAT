@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import socket
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -77,10 +78,14 @@ class OllamaProvider(ProviderBase):
             "cost_profile": "local_zero_token",
         })
         self.last_generation_provenance: dict[str, str] | None = None
+        self._explicit_base_url: str | None = None
+        self._explicit_model: str | None = None
         if self.config["configured"]:
             if not self.config["model"] or len(self.config["model"]) > 200:
                 raise ValueError("Ollama model must be explicit and at most 200 characters")
             self.config["base_url"] = self._validated_base_url()
+            self._explicit_base_url = self.config["base_url"]
+            self._explicit_model = self.config["model"]
 
     @staticmethod
     def _normalize_loopback_url(value: str) -> str:
@@ -110,7 +115,7 @@ class OllamaProvider(ProviderBase):
                 raise ValueError("Ollama host must resolve to loopback only")
             host = address.compressed
         try:
-            port = parsed.port or 11434
+            port = 11434 if parsed.port is None else parsed.port
         except ValueError as exc:
             raise ValueError("Ollama port is invalid") from exc
         if not 1 <= port <= 65535:
@@ -124,16 +129,41 @@ class OllamaProvider(ProviderBase):
         return self._normalize_loopback_url(str(self.config["base_url"]))
 
     def validate_loaded_config(self) -> bool:
-        """Registry persistence may not weaken the local-only endpoint contract."""
+        """Registry persistence may not weaken the local-only endpoint contract.
+
+        Persisted values can never configure an unconfigured provider, replace
+        the explicit host/model chosen at construction, or widen any bound.
+        """
         try:
+            if self._explicit_base_url is None or self._explicit_model is None:
+                return False
             normalized = self._normalize_loopback_url(str(self.config.get("base_url", "")))
             model = self.config.get("model")
-            if not isinstance(model, str) or not model.strip() or len(model) > 200:
+            if normalized != self._explicit_base_url:
                 return False
-            self.config["base_url"] = normalized
-            self.config["model"] = model.strip()
-            self.config["coder_model"] = model.strip()
+            if not isinstance(model, str) or model.strip() != self._explicit_model:
+                return False
+            numeric_bounds = {
+                "health_timeout_seconds": (0.1, self.MAX_HEALTH_TIMEOUT_SECONDS),
+                "request_timeout_seconds": (0.1, self.MAX_TIMEOUT_SECONDS),
+                "max_response_bytes": (1, self.MAX_RESPONSE_BYTES),
+                "max_request_bytes": (1, self.MAX_REQUEST_BYTES),
+                "num_ctx": (512, 2048),
+                "num_predict": (1, 512),
+                "keep_alive": (0, 300),
+            }
+            for key, (low, high) in numeric_bounds.items():
+                value = self.config.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return False
+                if not low <= float(value) <= high:
+                    return False
+            self.config["base_url"] = self._explicit_base_url
+            self.config["model"] = self._explicit_model
+            self.config["coder_model"] = self._explicit_model
             self.config["configured"] = True
+            self.config["billing_mode"] = "local_only"
+            self.config["cost_verified"] = True
             return True
         except (TypeError, ValueError):
             return False
@@ -151,22 +181,70 @@ class OllamaProvider(ProviderBase):
         return min(parsed, maximum)
 
     def _request_json(self, path: str, payload: dict | None = None, *, timeout: float | None = None) -> dict:
+        """One HTTP request under a total deadline, not a per-read timeout.
+
+        A socket timeout alone resets on every received chunk, so a slow-drip
+        local server could hold health/generation far past the configured
+        bound. The exchange runs on a daemon thread; on deadline expiry the
+        connection is shut down and a timeout is reported honestly.
+        """
         base_url = self._validated_base_url()
         parsed = urlsplit(base_url)
-        connection = http.client.HTTPConnection(
-            parsed.hostname,
-            parsed.port or 11434,
-            timeout=self._bounded_timeout(
-                timeout if timeout is not None else self.config["request_timeout_seconds"],
-                self.MAX_TIMEOUT_SECONDS,
-            ),
+        deadline = self._bounded_timeout(
+            timeout if timeout is not None else self.config.get("request_timeout_seconds"),
+            self.MAX_TIMEOUT_SECONDS,
         )
         body = None
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            request_limit = min(max(1, int(self.config["max_request_bytes"])), self.MAX_REQUEST_BYTES)
+            try:
+                request_limit = min(max(1, int(self.config["max_request_bytes"])), self.MAX_REQUEST_BYTES)
+            except (TypeError, ValueError):
+                request_limit = self.MAX_REQUEST_BYTES
             if len(body) > request_limit:
                 raise ValueError("Ollama request exceeds the configured byte limit")
+        connection = http.client.HTTPConnection(
+            parsed.hostname,
+            11434 if parsed.port is None else parsed.port,
+            timeout=deadline,
+        )
+        outcome: dict[str, object] = {}
+
+        def exchange() -> None:
+            try:
+                outcome["value"] = self._request_json_once(connection, path, body)
+            except BaseException as exc:  # re-raised on the calling thread
+                outcome["error"] = exc
+
+        try:
+            connection.connect()
+        except (socket.timeout, TimeoutError) as exc:
+            connection.close()
+            raise OllamaTimeoutError("Local Ollama request timed out") from exc
+        except OSError as exc:
+            connection.close()
+            raise OllamaUnavailableError("Local Ollama endpoint is unavailable") from exc
+        # Keep our own socket reference: HTTPConnection may detach .sock once
+        # the response object owns it, and shutdown is what interrupts a
+        # slow-drip recv blocked on the worker thread.
+        sock = connection.sock
+        worker = threading.Thread(target=exchange, name="ollama-loopback-request", daemon=True)
+        worker.start()
+        worker.join(deadline)
+        if worker.is_alive():
+            try:
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            connection.close()
+            worker.join(1.0)
+            raise OllamaTimeoutError("Local Ollama request timed out")
+        if "error" in outcome:
+            raise outcome["error"]  # type: ignore[misc]
+        return outcome["value"]  # type: ignore[return-value]
+
+    def _request_json_once(self, connection: http.client.HTTPConnection, path: str, body: bytes | None) -> dict:
         try:
             connection.request(
                 "POST" if body is not None else "GET",
@@ -175,7 +253,10 @@ class OllamaProvider(ProviderBase):
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
             )
             response = connection.getresponse()
-            limit = min(max(1, int(self.config["max_response_bytes"])), self.MAX_RESPONSE_BYTES)
+            try:
+                limit = min(max(1, int(self.config["max_response_bytes"])), self.MAX_RESPONSE_BYTES)
+            except (TypeError, ValueError):
+                limit = self.MAX_RESPONSE_BYTES
             raw = response.read(limit + 1)
             if len(raw) > limit:
                 raise OllamaResponseTooLargeError("Ollama response exceeded the configured byte limit")

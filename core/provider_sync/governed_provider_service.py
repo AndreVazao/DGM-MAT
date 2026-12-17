@@ -171,6 +171,15 @@ class GovernedProviderService:
                     "transport": str(provenance.get("transport", "")),
                     "scope": str(provenance.get("scope", "")),
                 }
+                if getattr(provider, "local_only", False) is True:
+                    configured_model = getattr(provider, "config", {}).get("model")
+                    if (
+                        not provenance["model"]
+                        or provenance["model"] != configured_model
+                        or provenance["transport"] != "http"
+                        or provenance["scope"] != "loopback_only"
+                    ):
+                        return denied("invalid_provider_provenance")
             else:
                 response = await asyncio.wait_for(
                     provider.chat(provider_messages, **chat_kwargs),

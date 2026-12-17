@@ -107,13 +107,25 @@ def initialize_default_providers():
     )
     if not ollama_explicitly_enabled:
         provider_registry._providers.pop("ollama", None)
-    if ollama_explicitly_enabled and provider_registry.get_provider("ollama") is None:
+    if ollama_explicitly_enabled:
         from core.providers.local.ollama_adapter import OllamaProvider
         try:
             adapter = OllamaProvider()
-            if adapter.config.get("configured") is True:
+            existing = provider_registry.get_provider("ollama")
+            if adapter.config.get("configured") is not True:
+                provider_registry._providers.pop("ollama", None)
+            elif existing is None:
+                provider_registry.register("ollama", adapter)
+            elif (
+                existing.config.get("base_url") != adapter.config.get("base_url")
+                or existing.config.get("model") != adapter.config.get("model")
+            ):
+                # Explicit configuration changed: never keep serving the
+                # stale host/model from an earlier initialization.
+                provider_registry._providers.pop("ollama", None)
                 provider_registry.register("ollama", adapter)
         except (TypeError, ValueError) as exc:
+            provider_registry._providers.pop("ollama", None)
             dgm_logger.warning(
                 f"ProviderRegistry: Ollama registration refused ({type(exc).__name__}); "
                 "explicit loopback host/model configuration is required."

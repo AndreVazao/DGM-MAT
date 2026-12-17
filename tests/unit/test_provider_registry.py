@@ -74,3 +74,21 @@ def test_default_initialization_rejects_non_loopback_ollama_host(monkeypatch):
     monkeypatch.setattr(registry_module.storage_manager, "read_data", lambda *_args: "")
     initialize_default_providers()
     assert registry_module.provider_registry.get_provider("ollama") is None
+
+
+def test_default_initialization_replaces_stale_ollama_configuration(monkeypatch):
+    from core.provider_sync import provider_registry as registry_module
+    from core.provider_sync.provider_registry import initialize_default_providers
+    monkeypatch.setattr(registry_module.provider_registry, "_providers", {})
+    monkeypatch.setattr(registry_module.storage_manager, "read_data", lambda *_args: "")
+    monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "model-a")
+    initialize_default_providers()
+    assert registry_module.provider_registry.get_provider("ollama").config["model"] == "model-a"
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "model-b")
+    initialize_default_providers()
+    assert registry_module.provider_registry.get_provider("ollama").config["model"] == "model-b"
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://192.168.1.50:11434")
+    initialize_default_providers()
+    assert registry_module.provider_registry.get_provider("ollama") is None
