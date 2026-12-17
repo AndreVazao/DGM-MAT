@@ -694,6 +694,19 @@ class VaultRawEvidenceImporter:
             raise ValueError("limit must be between 1 and 50")
         if not self.database_path.is_file():
             return {"status": "index_unavailable", "project_id": project, "kind": kind, "items": [], "count": 0}
+        with self._connect(read_only=True) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_message_classifications'"
+            ).fetchone()
+        if table is None:
+            return {
+                "status": "classification_index_unavailable",
+                "project_id": project,
+                "kind": kind,
+                "items": [],
+                "count": 0,
+                "read_only": True,
+            }
         tokens = list(dict.fromkeys(token.casefold() for token in _TOKEN.findall(query)))[:12]
         clauses = ["c.project_id=?", "c.kind=?"]
         params: list[Any] = [project, kind]

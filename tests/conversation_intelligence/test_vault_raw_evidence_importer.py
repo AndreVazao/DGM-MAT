@@ -357,7 +357,13 @@ def test_explicit_classification_preserves_raw_provenance_and_searches_by_projec
     source_sha = _classifiable_source(root)
     importer = VaultRawEvidenceImporter(root)
     importer.import_project("alpha")
-    before = importer.database_path.read_bytes()
+    archive_path = root / "projects" / "alpha" / "conversations" / "classifiable.json"
+    archive_before = archive_path.read_bytes()
+    with sqlite3.connect(importer.database_path) as db:
+        raw_before = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,provenance_json "
+            "FROM raw_source_messages ORDER BY message_id"
+        ).fetchall()
 
     result = importer.classify_messages(project_id="alpha", items=[
         {"source_sha256": source_sha, "conversation_id": "classification-conversation",
@@ -371,7 +377,13 @@ def test_explicit_classification_preserves_raw_provenance_and_searches_by_projec
     assert result["classified"] == 3
     assert result["verified_facts_created"] == 0
     assert result["raw_sources_modified"] == 0
-    assert importer.database_path.read_bytes() != before
+    assert archive_path.read_bytes() == archive_before
+    with sqlite3.connect(importer.database_path) as db:
+        raw_after = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,provenance_json "
+            "FROM raw_source_messages ORDER BY message_id"
+        ).fetchall()
+    assert raw_after == raw_before
     assert importer.search(project_id="alpha", query="offline")["count"] == 3
     intent = importer.search_classified(project_id="alpha", kind="user_intent", query="offline")
     assert intent["count"] == 1
