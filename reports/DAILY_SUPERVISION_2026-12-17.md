@@ -20,7 +20,7 @@ A branch default é `main`, no commit `b69b448707a44a50f574cb74496e68ee2dbbacbe`
 - PRs ainda abertas encontradas: #413, #410, #409, #408 e #407. #407 continua Draft; as restantes são relatórios documentais. Nenhuma foi alterada ou integrada nesta ronda.
 - Issues abertas relevantes incluem #402 (proteção de main), #406 (reconciliação de refs), #215/#208/#164 (captura e completude de conversas), #237 (Vault/memória), #159 (DGM-HUB) e #248 (readiness de agentes).
 - Ruleset `Protect main` (ID 29224483) permanece ativo, sem bypass, exigindo PR, sem deletion/non-fast-forward e com três contexts: `Windows installer digest gate`, `Compile and run only affected regressions`, `build (3.12)`. A exigência de aprovação humana continua em zero e a resolução de threads não é obrigatória.
-- No SHA atual de main, a API devolveu três check-runs concluídos com sucesso: `Mission lifecycle (windows-latest)`, `Mission lifecycle (ubuntu-latest)` e `Windows Executable Build`. Não foram encontrados check-runs com os nomes exatos dos três contexts obrigatórios; o status commit clássico devolveu `pending` sem statuses. A correspondência entre contexts exigidos e checks atuais precisa de ser esclarecida antes de declarar a governação CI plenamente satisfeita.
+- No SHA atual de main, a API devolveu três check-runs concluídos com sucesso: `Mission lifecycle (windows-latest)`, `Mission lifecycle (ubuntu-latest)` e `build (3.12)`. O context obrigatório `build (3.12)` está satisfeito; não foram encontrados check-runs com os nomes exatos `Windows installer digest gate` e `Compile and run only affected regressions`. O status commit clássico devolveu `pending` sem statuses. A correspondência dos dois contexts em falta precisa de ser esclarecida antes de declarar a governação CI plenamente satisfeita.
 - Workflow Windows Build: [run #810](https://github.com/AndreVazao/DGM-MAT/actions/runs/49901978569), sucesso no SHA `b69b448707a44a50f574cb74496e68ee2dbbacbe`.
 
 ## 5. Correções feitas
@@ -48,7 +48,7 @@ O código merged em #417 acrescenta project_id explícito aos caminhos de propos
 ## 10. Riscos e bloqueios
 1. PC offline impede validação operacional e teste de missão real.
 2. #417 foi integrada apesar da instrução de aguardar revisão/CI/E2E na descrição; reviews API vazias.
-3. Os três contexts obrigatórios do ruleset não aparecem nominalmente entre os check-runs observados no HEAD atual.
+3. Dos três contexts obrigatórios do ruleset, apenas `build (3.12)` aparece como check-run verde no HEAD atual; os outros dois não foram encontrados.
 4. Captura integral de conversas multi-IA, cobertura por plataforma e recuperação de anexos continuam sem prova.
 5. O artefacto tem digest GitHub, mas não hash independente nem instalação verificada.
 
