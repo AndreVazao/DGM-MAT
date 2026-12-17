@@ -94,7 +94,7 @@ class VaultRawEvidenceImporter:
 
     def _candidate_files(self) -> list[Path]:
         roots = (
-            self.root / "projects",
+            self.root / "projects" / self._requested_project_id / "conversations",
             self.root / "providers" / "browser-captures",
             self.root / "providers" / "chrome-imports",
         )
@@ -128,8 +128,10 @@ class VaultRawEvidenceImporter:
             payload = json.loads(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Vault source is not valid UTF-8 JSON") from exc
-        if not isinstance(payload, dict) or payload.get("schema") not in _SUPPORTED_SCHEMAS:
-            raise ValueError("Vault source schema is unsupported")
+        if not isinstance(payload, dict):
+            raise ValueError("Vault source root must be an object")
+        if payload.get("schema") not in _SUPPORTED_SCHEMAS:
+            return None
         relative = path.relative_to(self.root).as_posix()
         parts = Path(relative).parts
         if len(parts) >= 3 and parts[0] == "projects" and parts[1] != project_id:
@@ -217,6 +219,7 @@ class VaultRawEvidenceImporter:
         project = canonical_project_id(project_id)
         if not self.root.is_dir():
             raise FileNotFoundError("Vault root is unavailable")
+        self._requested_project_id = project
         candidates = self._candidate_files()
         prepared: list[dict[str, Any]] = []
         total_bytes = 0
@@ -228,7 +231,9 @@ class VaultRawEvidenceImporter:
             if total_bytes > _MAX_TOTAL_BYTES:
                 raise ValueError("Vault import exceeds the 16 MiB aggregate file limit")
             raw = path.read_bytes()
-            prepared.append(self._parse_source(path, raw, project))
+            parsed = self._parse_source(path, raw, project)
+            if parsed is not None:
+                prepared.append(parsed)
 
         self._ensure_schema()
         inserted_sources = 0
