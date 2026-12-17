@@ -30,6 +30,7 @@ def import_telescope_conversations():
 
 class VaultRawImportRequest(BaseModel):
     project_id: str = Field(min_length=2, max_length=128)
+    selected_pool_source_sha256: list[str] = Field(default_factory=list, max_length=100)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -54,13 +55,29 @@ def import_vault_raw_evidence(payload: VaultRawImportRequest, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
-        return VaultRawEvidenceImporter().import_project(payload.project_id)
+        return VaultRawEvidenceImporter().import_project(
+            payload.project_id,
+            selected_pool_source_sha256=payload.selected_pool_source_sha256,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Vault root or selected archive is unavailable.") from exc
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="Local Vault read/write failed.") from exc
+
+
+@router.get("/vault/raw-pool")
+def list_vault_raw_pool_sources(request: Request):
+    """List bounded shared-pool source digests; importing still requires explicit selection."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().list_pool_sources()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault pool inventory is unavailable.") from exc
 
 
 @router.get("/vault/raw-search")
