@@ -131,6 +131,27 @@ class CommandExecutor:
         return (name,) if Path(name).suffix else tuple(name + ext for ext in extensions)
 
     def _resolve_executable(self, names: tuple[str, ...]) -> dict[str, Any] | None:
+        # A caller-supplied resolver is a deterministic test seam. Do not mix it
+        # with the host PATH, which may contain a real executable on CI runners.
+        if self.which is not shutil.which:
+            for name in names:
+                hinted = self.which(name)
+                if not isinstance(hinted, str) or not hinted:
+                    continue
+                path = Path(hinted)
+                if not path.is_absolute():
+                    continue
+                resolved_hint = path.resolve(strict=False)
+                roots = (Path.cwd().resolve(strict=False), *self.allowed_roots)
+                if any(self._is_relative_to(resolved_hint, root) for root in roots):
+                    continue
+                try:
+                    identity = self._executable_identity(path)
+                except (OSError, RuntimeError):
+                    identity = {"path": str(resolved_hint), "test_double": True}
+                return {"path": identity["path"], "identity": identity, "source": "injected_test_resolver"}
+            return None
+
         for name in names:
             for entry in self._path_entries():
                 directory = Path(entry).expanduser()
@@ -160,28 +181,6 @@ class CommandExecutor:
                                 "source": "absolute_path"}
                     except (OSError, RuntimeError):
                         continue
-            # This injected resolver exists solely for legacy unit-test doubles.
-            # The production default never delegates resolution to shutil.which.
-            if self.which is not shutil.which:
-                hinted = self.which(name)
-                if isinstance(hinted, str) and hinted:
-                    path = Path(hinted)
-                    resolved_hint = path.resolve(strict=False) if path.is_absolute() else None
-                    safe_hint = bool(resolved_hint and resolved_hint.is_absolute())
-                    if safe_hint:
-                        for root in (Path.cwd().resolve(strict=False), *self.allowed_roots):
-                            try:
-                                resolved_hint.relative_to(root)
-                                safe_hint = False
-                                break
-                            except ValueError:
-                                pass
-                    if safe_hint:
-                        try:
-                            identity = self._executable_identity(path)
-                        except (OSError, RuntimeError):
-                            identity = {"path": str(resolved_hint), "test_double": True}
-                        return {"path": identity["path"], "identity": identity, "source": "injected_test_resolver"}
         return None
 
     def _resolution_for(self, command_id: str, readiness: dict[str, Any] | None) -> dict[str, Any] | None:
