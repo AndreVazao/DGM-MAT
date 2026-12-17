@@ -1369,6 +1369,10 @@ class MissionEngine:
 
         started = time.monotonic()
         readiness = mission.metadata.get("executor_readiness", {}).get("command_readiness")
+        if not isinstance(readiness, dict) or readiness.get("status") != "READY":
+            raise RuntimeError(
+                f"Read-only diagnostic {command_id} has no persisted safe executable readiness; execution refused."
+            )
         observation = self.command_executor.execute(command_id, readiness=readiness)
         if not isinstance(observation, dict):
             raise RuntimeError(f"Read-only diagnostic {command_id} returned an invalid observation.")
