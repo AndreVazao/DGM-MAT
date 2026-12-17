@@ -141,3 +141,19 @@ def test_repository_style_project_id_maps_to_safe_vault_folder_without_inference
 
     assert result["project_id"] == "owner/project"
     assert result["messages_imported"] == 1
+
+
+def test_aggregate_message_count_is_checked_before_any_database_write(tmp_path, monkeypatch):
+    from core.conversation_intelligence import vault_raw_evidence_importer as module
+
+    root = tmp_path / "vault"
+    folder = root / "providers" / "chrome-imports"
+    _write_source(folder / "one.json", conversation_id="one")
+    _write_source(folder / "two.json", conversation_id="two")
+    monkeypatch.setattr(module, "_MAX_MESSAGES", 1)
+    importer = VaultRawEvidenceImporter(root)
+
+    with pytest.raises(ValueError, match="5000-message batch limit"):
+        importer.import_project("project/one")
+
+    assert not importer.database_path.exists()
