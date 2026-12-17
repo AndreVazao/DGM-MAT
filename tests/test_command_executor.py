@@ -403,3 +403,17 @@ def test_system_path_binary_passes_readiness_and_execute_with_identical_absolute
     result = executor.execute("system.summary", readiness=ready)
     assert ready["status"] == "READY" and result["status"] == "passed"
     assert ready["executable_path"] == calls[0][0] == str(executable.resolve())
+
+
+def test_absolute_path_symlink_alias_inside_cwd_or_allowed_root_is_rejected(tmp_path, monkeypatch):
+    cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
+    cwd.mkdir(); allowed.mkdir(); system.mkdir()
+    _make_executable(system / "pwsh")
+    (cwd / "system-bin").symlink_to(system, target_is_directory=True)
+    (allowed / "system-bin").symlink_to(system, target_is_directory=True)
+    monkeypatch.chdir(cwd)
+    for path_entry in (str(cwd / "system-bin"), str(allowed / "system-bin")):
+        monkeypatch.setenv("PATH", path_entry)
+        ready = CommandExecutor(allowed_roots=[allowed], platform="posix").readiness("system.summary")
+        assert ready["status"] == "WAITING_FOR_CAPABILITY"
+        assert ready["reason_code"] == "COMMAND_UNAVAILABLE"
