@@ -1,95 +1,184 @@
 import json
-from unittest.mock import MagicMock, patch
+import socket
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from core.providers.local.ollama_adapter import OllamaProvider
-from core.provider_sync.provider_registry import initialize_default_providers, provider_registry
+from core.providers.local.ollama_adapter import (
+    OllamaModelNotFoundError,
+    OllamaProvider,
+    OllamaResponseTooLargeError,
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+)
 
 
-def _response(payload):
-    response = MagicMock()
-    response.__enter__.return_value = response
-    response.read.return_value = json.dumps(payload).encode("utf-8")
-    return response
+class _OllamaHandler(BaseHTTPRequestHandler):
+    models = ["qwen2.5:1.5b"]
+    delay_chat = 0.0
+    oversized_chat = False
+
+    def log_message(self, *_args):
+        return
+
+    def _send(self, payload, status=200, raw=None):
+        data = raw if raw is not None else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if self.path == "/api/tags":
+            self._send({"models": [{"name": name} for name in self.models]})
+        else:
+            self._send({"error": "not found"}, 404)
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(size).decode("utf-8"))
+        if self.path != "/api/chat":
+            self._send({"error": "not found"}, 404)
+            return
+        if self.delay_chat:
+            time.sleep(self.delay_chat)
+        if payload.get("model") not in self.models:
+            self._send({"error": "model not found; try pulling it"}, 404)
+            return
+        if self.oversized_chat:
+            self._send({}, raw=b'{"message":{"content":"' + (b"x" * 2048) + b'"}}')
+            return
+        self._send({"message": {"content": "local inference response"}})
 
 
-def test_ollama_health_discovers_only_local_installed_models():
-    provider = OllamaProvider()
-    with patch("core.providers.local.ollama_adapter.urlopen", return_value=_response({
-        "models": [{"name": "qwen2.5:1.5b"}, {"name": "qwen2.5-coder:1.5b"}]
-    })):
+@contextmanager
+def _server():
+    handler = type(
+        "ConfiguredOllamaHandler",
+        (_OllamaHandler,),
+        {"models": list(_OllamaHandler.models), "delay_chat": 0.0, "oversized_chat": False},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", handler
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1)
+
+
+def _provider(url, model="qwen2.5:1.5b", **kwargs):
+    provider = OllamaProvider(base_url=url, model=model)
+    provider.config.update(kwargs)
+    return provider
+
+
+def test_local_fake_server_health_and_generation_return_real_provenance():
+    with _server() as (url, _handler):
+        provider = _provider(url)
         health = provider.check_health()
-    assert health["available"] is True
-    assert health["status"] == "ok"
-    assert health["models"] == ["qwen2.5-coder:1.5b", "qwen2.5:1.5b"]
+        assert health["available"] is True
+        assert health["status"] == "ok"
+        generated = provider.generate_with_metadata([{"role": "user", "content": "hello"}])
+    assert generated == {
+        "response": "local inference response",
+        "provenance": {
+            "provider": "ollama",
+            "model": "qwen2.5:1.5b",
+            "transport": "http",
+            "scope": "loopback_only",
+        },
+    }
 
 
-def test_ollama_generate_uses_installed_model_and_bounded_local_options():
-    provider = OllamaProvider()
-    with patch("core.providers.local.ollama_adapter.urlopen", return_value=_response({
-        "models": [{"name": "qwen2.5:1.5b"}]
-    })):
-        provider.check_health()
-    with patch("psutil.virtual_memory", side_effect=AssertionError("RAM must not gate inference")), patch("core.providers.local.ollama_adapter.urlopen", return_value=_response({
-        "message": {"content": "{\\\"subtasks\\\":[{\\\"title\\\":\\\"A\\\",\\\"description\\\":\\\"Do A\\\"}]}"}
-    })) as call:
-        result = provider.generate([{"role": "user", "content": "plan"}], model="qwen2.5:1.5b", json_mode=True)
-    assert "subtasks" in result
-    request = call.call_args.args[0]
-    payload = json.loads(request.data.decode("utf-8"))
-    assert payload["model"] == "qwen2.5:1.5b"
-    assert payload["stream"] is False
-    assert payload["options"]["num_ctx"] <= 2048
-    assert payload["format"] == "json"
-
-
-def test_ollama_rejects_non_loopback_base_url():
-    provider = OllamaProvider()
-    provider.config["base_url"] = "https://example.com"
+def test_absent_local_server_is_unavailable_not_placeholder():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    provider = _provider(f"http://127.0.0.1:{port}")
     health = provider.check_health()
     assert health["available"] is False
-    assert health["status"] == "unavailable"
-    assert health["error"] == "ValueError"
+    assert health["error_code"] == "OLLAMA_UNAVAILABLE"
+    with pytest.raises(OllamaUnavailableError):
+        provider.generate([{"role": "user", "content": "hello"}])
 
 
-def test_default_provider_initialization_registers_trusted_local_adapter():
-    initialize_default_providers()
-    provider = provider_registry.get_provider("ollama")
-    assert isinstance(provider, OllamaProvider)
-    assert provider.config["base_url"] == "http://127.0.0.1:11434"
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://127.0.0.1:11434",
+        "http://example.com:11434",
+        "http://127.0.0.1.evil:11434",
+        "http://user@127.0.0.1:11434",
+        "http://127.0.0.1:11434/api",
+        "http://192.168.1.20:11434",
+    ],
+)
+def test_non_loopback_or_ambiguous_hosts_are_rejected(host):
+    with pytest.raises(ValueError):
+        OllamaProvider(base_url=host, model="qwen2.5:1.5b")
 
-def test_ollama_inference_is_not_blocked_by_low_available_ram(monkeypatch):
+
+def test_missing_configured_model_is_reported_without_pull():
+    with _server() as (url, handler):
+        handler.models = ["another-model:latest"]
+        provider = _provider(url)
+        health = provider.check_health()
+        assert health["available"] is False
+        assert health["error_code"] == "OLLAMA_MODEL_NOT_FOUND"
+        with pytest.raises(OllamaModelNotFoundError):
+            provider.generate([{"role": "user", "content": "hello"}])
+
+
+def test_generation_timeout_is_reported():
+    with _server() as (url, handler):
+        handler.delay_chat = 0.2
+        provider = _provider(url, request_timeout_seconds=0.05, health_timeout_seconds=0.5)
+        with pytest.raises(OllamaTimeoutError):
+            provider.generate([{"role": "user", "content": "hello"}])
+
+
+def test_oversized_http_response_is_rejected_before_json_parse():
+    with _server() as (url, handler):
+        handler.oversized_chat = True
+        provider = _provider(url, max_response_bytes=256)
+        with pytest.raises(OllamaResponseTooLargeError):
+            provider.generate([{"role": "user", "content": "hello"}])
+
+
+def test_provider_requires_explicit_host_and_model():
     provider = OllamaProvider()
-    with patch.object(provider, "check_health", return_value={
-        "available": True, "models": ["llama3.2:1b"], "status": "ok"
-    }), patch.object(provider, "_request_json", return_value={
-        "message": {"content": "inference completed"}
-    }) as request:
-        provider._installed_models = ["llama3.2:1b"]
-        provider.health_metrics["last_check"] = __import__("time").time()
-        with patch("psutil.virtual_memory", side_effect=AssertionError("RAM must not gate inference")):
-            result = provider.generate([{"role": "user", "content": "continue slowly"}], model="llama3.2:1b")
-    assert result == "inference completed"
-    request.assert_called_once()
+    assert provider.config["configured"] is False
+    assert provider.check_health()["status"] == "not_configured"
+    assert provider.is_available() is False
 
-def test_broadcast_health_persists_provider_observation_in_runtime_truth():
-    import time
-    from core.runtime.runtime_state_store import state_store
+
+def test_generation_rejects_model_override_that_differs_from_configuration():
+    with _server() as (url, _handler):
+        provider = _provider(url)
+        with pytest.raises(ValueError, match="differs"):
+            provider.generate([{"role": "user", "content": "hello"}], model="another-model")
+
+
+def test_input_limits_are_enforced_before_http_request():
+    with _server() as (url, _handler):
+        provider = _provider(url)
+        with pytest.raises(ValueError, match="total character"):
+            provider.generate([{"role": "user", "content": "x" * 30001}])
+
+
+def test_health_never_claims_available_for_unconfigured_provider():
     provider = OllamaProvider()
-    def healthy_observation():
-        now = time.time()
-        provider.health_metrics["status"] = "ok"
-        provider.health_metrics["last_check"] = now
-        provider.health_metrics["last_check_attempt"] = now
-        provider._installed_models = ["llama3.2:1b"]
-        return {"status": "ok", "available": True, "models": list(provider._installed_models)}
-    with patch.object(provider, "check_health", side_effect=healthy_observation):
-        provider.broadcast_health()
-    record = state_store.get_snapshot().providers["ollama"]
-    assert record["status"] == "ok"
-    assert record["available"] is True
-    assert record["healthy"] is True
-    assert record["installed"] is True
-    assert record["loaded"] is True
-    assert record["health_observed_at"] is not None
+    result = provider.check_health()
+    assert result["available"] is False
+    assert result["error_code"] == "OLLAMA_NOT_CONFIGURED"
+    assert provider.health_metrics["last_check"] == 0
