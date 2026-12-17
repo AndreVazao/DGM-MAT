@@ -77,6 +77,15 @@ def test_imports_recovery_ledger_tables_and_domain_file_as_raw_unclassified(tmp_
     assert item["classification"] == "unclassified"
     assert item["verified_fact"] is False
 
+    ledger_hit = importer.raw_importer.search(
+        project_id="dgm-mat", query="Raw recovery source", limit=20
+    )["items"][0]
+    assert ledger_hit["provenance"]["source_kind"] == "recovery_ledger"
+    assert ledger_hit["provenance"]["source_ref"].endswith("#recovery_sources")
+    assert ledger_hit["provenance"]["source_record_id"] == "chatgpt:conversation-17"
+    assert len(ledger_hit["provenance"]["record_sha256"]) == 64
+    assert ledger_hit["verified_fact"] is False
+
 
 def test_project_id_is_required_and_invalid_value_writes_nothing(tmp_path):
     ledger, memory = _sources(tmp_path)
@@ -206,7 +215,13 @@ def test_import_endpoint_requires_operator_scope_and_explicit_project(tmp_path, 
         additional_session_managers=(extension_session_manager,),
     )
     client = TestClient(app)
-    assert client.post("/runtime/memory/raw-import/recovery-domain").status_code == 422
+    operator_token, _ = session_manager.create_session(
+        subject="operator-user", scopes={"operator", "local-client"}
+    )
+    operator_headers = {"Authorization": "Bearer " + operator_token}
+    assert client.post(
+        "/runtime/memory/raw-import/recovery-domain", headers=operator_headers
+    ).status_code == 422
 
     local_token, _ = session_manager.create_session(
         subject="reader", scopes={"local-client"}
@@ -218,12 +233,9 @@ def test_import_endpoint_requires_operator_scope_and_explicit_project(tmp_path, 
     assert denied.status_code == 403
     assert not importer.raw_importer.database_path.exists()
 
-    operator_token, _ = session_manager.create_session(
-        subject="operator-user", scopes={"operator", "local-client"}
-    )
     accepted = client.post(
         "/runtime/memory/raw-import/recovery-domain?project_id=project-a",
-        headers={"Authorization": "Bearer " + operator_token},
+        headers=operator_headers,
     )
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["classification"] == "raw_unclassified"
