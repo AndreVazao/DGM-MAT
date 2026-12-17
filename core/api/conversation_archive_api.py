@@ -34,8 +34,10 @@ class VaultRawImportRequest(BaseModel):
 
 def _require_vault_operator(request: Request) -> None:
     principal = getattr(request.state, "dgm_principal", {}) or {}
+    if not isinstance(principal, dict):
+        raise HTTPException(status_code=403, detail="Authenticated operator scope is required.")
     scopes = set(principal.get("scopes") or ())
-    if not isinstance(principal, dict) or not principal.get("session_id") or "operator" not in scopes:
+    if not principal.get("session_id") or "operator" not in scopes:
         raise HTTPException(status_code=403, detail="Authenticated operator scope is required.")
 
 
