@@ -78,6 +78,8 @@ class OllamaProvider(ProviderBase):
         })
         self.last_generation_provenance: dict[str, str] | None = None
         if self.config["configured"]:
+            if not self.config["model"] or len(self.config["model"]) > 200:
+                raise ValueError("Ollama model must be explicit and at most 200 characters")
             self.config["base_url"] = self._validated_base_url()
 
     @staticmethod
@@ -238,7 +240,7 @@ class OllamaProvider(ProviderBase):
                 "base_url": self.config["base_url"], "latency_ms": round(latency_ms, 2),
                 "cost_profile": "local_zero_token",
             }
-        except OllamaError as exc:
+        except (OllamaError, ValueError) as exc:
             self._installed_models = []
             self.health_metrics["status"] = "unavailable"
             self.health_metrics["last_check"] = now
@@ -246,6 +248,7 @@ class OllamaProvider(ProviderBase):
             code = (
                 "OLLAMA_TIMEOUT" if isinstance(exc, OllamaTimeoutError)
                 else "OLLAMA_RESPONSE_TOO_LARGE" if isinstance(exc, OllamaResponseTooLargeError)
+                else "OLLAMA_INVALID_CONFIGURATION" if isinstance(exc, ValueError)
                 else "OLLAMA_UNAVAILABLE"
             )
             return {
