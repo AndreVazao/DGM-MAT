@@ -46,6 +46,10 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+class VaultProjectAssignmentConflict(ValueError):
+    """The source explicitly belongs to a different project."""
+
+
 class VaultRawEvidenceImporter:
     """Import immutable Vault messages as source evidence, never as typed knowledge."""
 
@@ -229,7 +233,7 @@ class VaultRawEvidenceImporter:
         parts = Path(relative).parts
         expected_folder = re.sub(r"[^a-zA-Z0-9._-]+", "-", project_id).strip(".-_").lower()
         if len(parts) >= 3 and parts[0] == "projects" and parts[1] != expected_folder:
-            raise ValueError("Vault source belongs to a different project; no records were written")
+            raise VaultProjectAssignmentConflict("Vault source belongs to a different project; no records were written")
 
         if payload["schema"] == "dgm-mat.vault-conversation.v1":
             conversations = [payload]
@@ -248,7 +252,7 @@ class VaultRawEvidenceImporter:
             declared.append(payload.get("project_id"))
         for value in declared:
             if not isinstance(value, str) or canonical_project_id(value) != project_id:
-                raise ValueError("Vault source is explicitly assigned to a different project; no records were written")
+                raise VaultProjectAssignmentConflict("Vault source is explicitly assigned to a different project; no records were written")
         provider_default = payload.get("provider")
         if provider_default is not None and (not isinstance(provider_default, str) or len(provider_default) > 100):
             raise ValueError("Vault provider is missing or invalid")
