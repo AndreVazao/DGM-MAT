@@ -1,0 +1,72 @@
+from types import SimpleNamespace
+
+import pytest
+
+from core.api import conversation_archive_api
+from core.api.security_policy import SecurityScope, classify_route
+
+
+def _operator_request():
+    return SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "test-session",
+        "subject": "operator",
+        "scopes": ["operator"],
+    }))
+
+
+def test_raw_vault_routes_are_operator_only():
+    assert classify_route("/runtime/conversations/vault/raw-import", ("POST",)).scope is SecurityScope.OPERATOR
+    assert classify_route("/runtime/conversations/vault/raw-search", ("GET",)).scope is SecurityScope.OPERATOR
+
+
+def test_import_endpoint_requires_operator_scope():
+    request = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "read-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="project/one"),
+            request,
+        )
+    assert getattr(error.value, "status_code", None) == 403
+
+
+def test_import_endpoint_passes_explicit_project_without_inference(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def import_project(self, project_id):
+            captured["project_id"] = project_id
+            return {"status": "completed", "project_id": project_id}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.import_vault_raw_evidence(
+        conversation_archive_api.VaultRawImportRequest(project_id="Project/One"),
+        _operator_request(),
+    )
+    assert captured["project_id"] == "Project/One"
+    assert result["project_id"] == "Project/One"
+
+
+def test_search_endpoint_passes_explicit_project_and_query(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def search(self, **kwargs):
+            captured.update(kwargs)
+            return {"status": "no_results", "project_id": kwargs["project_id"]}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.search_vault_raw_evidence(
+        _operator_request(), project_id="project/one", q="original source", limit=12,
+    )
+    assert captured == {
+        "project_id": "project/one", "query": "original source", "limit": 12,
+    }
+    assert result["project_id"] == "project/one"
