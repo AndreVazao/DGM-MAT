@@ -287,6 +287,10 @@ class OllamaProvider(ProviderBase):
             health = self.check_health()
             if health.get("error_code") == "OLLAMA_MODEL_NOT_FOUND":
                 raise OllamaModelNotFoundError("Configured local Ollama model is not installed")
+            if health.get("error_code") == "OLLAMA_TIMEOUT":
+                raise OllamaTimeoutError("Local Ollama health probe timed out")
+            if health.get("error_code") == "OLLAMA_RESPONSE_TOO_LARGE":
+                raise OllamaResponseTooLargeError("Local Ollama health response exceeded the byte limit")
             if health.get("available") is not True:
                 raise OllamaUnavailableError("Configured local Ollama endpoint is unavailable")
         payload: dict = {
