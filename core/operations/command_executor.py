@@ -158,7 +158,7 @@ class CommandExecutor:
                         continue
             # This injected resolver exists solely for legacy unit-test doubles.
             # The production default never delegates resolution to shutil.which.
-            if self._custom_which:
+            if self.which is not shutil.which:
                 hinted = self.which(name)
                 if isinstance(hinted, str) and hinted:
                     path = Path(hinted)
@@ -193,7 +193,11 @@ class CommandExecutor:
         if not isinstance(resolution, dict) or not isinstance(resolution.get("identity"), dict):
             return None
         path = resolution.get("path")
-        return resolution if isinstance(path, str) and Path(path).is_absolute() else None
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            return None
+        if readiness.get("executable_path") != path:
+            return None
+        return resolution
 
     def _recheck_executable(self, resolution: dict[str, Any] | None) -> bool:
         if not isinstance(resolution, dict):
@@ -213,7 +217,7 @@ class CommandExecutor:
         try:
             return self._executable_identity(path) == identity
         except (OSError, RuntimeError):
-            return bool(self._custom_which and identity.get("test_double")
+            return bool(self.which is not shutil.which and identity.get("test_double")
                         and str(path.resolve(strict=False)) == identity.get("path"))
 
     def readiness(self, command_id: str) -> dict[str, Any]:
