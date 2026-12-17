@@ -112,6 +112,7 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("GET",), "/runtime/memory/search", SecurityScope.LOCAL_CLIENT, "Bounded read-only lexical search restricted to explicitly project-bound knowledge records."),
     RouteClassification(("POST",), "/runtime/memory/bind", SecurityScope.OPERATOR, "Explicit operator-authenticated project binding for one existing typed knowledge record."),
     RouteClassification(("POST",), "/runtime/conversations/vault/raw-import", SecurityScope.OPERATOR, "Imports bounded local Vault messages as raw project-scoped evidence; no classification, providers or network."),
+    RouteClassification(("GET",), "/runtime/conversations/vault/raw-pool", SecurityScope.OPERATOR, "Lists bounded shared-pool source digests for explicit operator selection; no transcript bodies."),
     RouteClassification(("GET",), "/runtime/conversations/vault/raw-search", SecurityScope.OPERATOR, "Read-only local search over raw Vault messages bound to one explicit project."),
     RouteClassification(("GET",), "/runtime/missions/{mission_id}", SecurityScope.LOCAL_CLIENT, "One durable mission checkpoint and result; read-only."),
     RouteClassification(("GET",), "/runtime/office/telemetry", SecurityScope.LOCAL_CLIENT, "Content-minimized read-only mission/queue telemetry for the virtual office."),
