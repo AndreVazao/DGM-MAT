@@ -22,6 +22,10 @@ class OllamaUnavailableError(OllamaError):
     """The configured local Ollama endpoint could not be reached."""
 
 
+class OllamaNotConfiguredError(OllamaError):
+    """The provider is disabled or lacks explicit endpoint/model configuration."""
+
+
 class OllamaTimeoutError(OllamaUnavailableError):
     """The local Ollama endpoint exceeded its bounded timeout."""
 
@@ -48,6 +52,26 @@ class OllamaProvider(ProviderBase):
     MAX_REQUEST_BYTES = 512 * 1024
     MAX_TIMEOUT_SECONDS = 30.0
     MAX_HEALTH_TIMEOUT_SECONDS = 3.0
+
+    @classmethod
+    def from_environment(cls) -> "OllamaProvider":
+        """Build only from the single explicit, enabled provider configuration.
+
+        This factory validates configuration only: it never probes the endpoint,
+        starts Ollama, discovers models, or downloads anything.
+        """
+        if os.getenv("DGM_OLLAMA_ENABLED", "").strip() != "1":
+            raise OllamaNotConfiguredError("DGM_OLLAMA_ENABLED is not explicitly set to 1")
+        base_url = os.getenv("DGM_OLLAMA_BASE_URL", "").strip()
+        model = os.getenv("DGM_OLLAMA_MODEL", "").strip()
+        if not base_url or not model:
+            raise OllamaNotConfiguredError(
+                "DGM_OLLAMA_BASE_URL and DGM_OLLAMA_MODEL must both be explicitly configured"
+            )
+        try:
+            return cls(base_url=base_url, model=model)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid explicit Ollama configuration: {exc}") from exc
 
     def __init__(self, *, base_url: str | None = None, model: str | None = None):
         super().__init__("ollama")

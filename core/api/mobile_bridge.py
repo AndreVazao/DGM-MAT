@@ -71,17 +71,44 @@ def _tailscale_identity() -> dict:
 
 
 def _ollama_status() -> dict:
+    """Report only the explicitly enabled/configured model's observed readiness."""
+    from core.providers.local.ollama_adapter import (
+        OllamaNotConfiguredError,
+        OllamaProvider,
+    )
+
     try:
-        from urllib.request import urlopen
+        provider = OllamaProvider.from_environment()
+    except OllamaNotConfiguredError as exc:
+        reason = "disabled" if "ENABLED" in str(exc) else "configuration_incomplete"
+        return {
+            "provider": "ollama", "available": False, "status": "not_configured",
+            "model": None, "models": [], "reason": reason,
+            "error": str(exc), "provenance": None,
+        }
+    except (TypeError, ValueError) as exc:
+        return {
+            "provider": "ollama", "available": False, "status": "invalid_configuration",
+            "model": None, "models": [], "reason": "invalid_configuration",
+            "error": str(exc), "provenance": None,
+        }
 
-        with urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        models = [item.get("name") for item in payload.get("models", [])]
-        installed = [m for m in models if isinstance(m, str) and m.strip()]
-        return {"available": bool(installed), "models": installed}
-    except (OSError, ValueError, TypeError):
-        return {"available": False, "models": []}
-
+    health = provider.check_health()
+    available = health.get("available") is True
+    model = provider.config.get("model")
+    return {
+        "provider": "ollama",
+        "available": available,
+        "status": "ready" if available else "unavailable",
+        "model": model,
+        "models": health.get("models", []),
+        "reason": "ready" if available else health.get("error_code") or "provider_unavailable",
+        "error": health.get("error"),
+        "provenance": {
+            "provider": "ollama", "model": model,
+            "transport": "http", "scope": "loopback_only",
+        } if available else None,
+    }
 
 @router.get("/status")
 def get_mobile_status():

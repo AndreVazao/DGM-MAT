@@ -57,50 +57,105 @@ def test_service_keeps_continuous_conversation(tmp_path: Path):
     assert len(response["thread"]["messages"]) == 2
 
 
-def test_local_llm_defaults_to_manual_and_never_starts_ollama_implicitly(tmp_path, monkeypatch):
+def test_mobile_local_llm_disabled_is_unavailable_without_provider_probe(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import sys
+    from core.providers.local.ollama_adapter import OllamaProvider
 
     service = MobileConversationService(ConversationStore(tmp_path / "conversations.json"))
-    monkeypatch.delenv("DGM_MOBILE_LOCAL_LLM", raising=False)
-    monkeypatch.setitem(
-        sys.modules,
-        "psutil",
-        SimpleNamespace(virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)),
-    )
-    monkeypatch.setattr(service, "_select_installed_model", lambda intent: "qwen2.5:1.5b")
-    monkeypatch.setattr(service, "_ollama_available", lambda: False)
-    with patch.object(service, "_start_ollama") as start_ollama:
+    monkeypatch.delenv("DGM_OLLAMA_ENABLED", raising=False)
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "qwen2.5:1.5b")
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)
+    ))
+    with patch.object(OllamaProvider, "check_health", side_effect=AssertionError("network probe")):
         answer = service._try_local_llm(
             SimpleNamespace(messages=[], project=None, repository=None),
             SimpleNamespace(intent="chat"),
         )
-
     assert answer is None
-    start_ollama.assert_not_called()
+    assert service._last_local_llm_status["available"] is False
+    assert service._last_local_llm_status["reason"] == "disabled"
 
 
-def test_local_llm_auto_start_requires_explicit_opt_in(tmp_path, monkeypatch):
+def test_mobile_local_llm_incomplete_config_is_unavailable_without_probe(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import sys
+    from core.providers.local.ollama_adapter import OllamaProvider
 
     service = MobileConversationService(ConversationStore(tmp_path / "conversations.json"))
-    monkeypatch.setenv("DGM_MOBILE_LOCAL_LLM", "auto")
-    monkeypatch.setitem(
-        sys.modules,
-        "psutil",
-        SimpleNamespace(virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)),
-    )
-    monkeypatch.setattr(service, "_select_installed_model", lambda intent: "qwen2.5:1.5b")
-    with patch.object(service, "_ollama_available", side_effect=[False, False]):
-        with patch.object(service, "_start_ollama") as start_ollama:
-            answer = service._try_local_llm(
-                SimpleNamespace(messages=[], project=None, repository=None),
-                SimpleNamespace(intent="chat"),
-            )
-
+    monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
+    monkeypatch.delenv("DGM_OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("DGM_OLLAMA_MODEL", raising=False)
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)
+    ))
+    with patch.object(OllamaProvider, "check_health", side_effect=AssertionError("network probe")):
+        answer = service._try_local_llm(
+            SimpleNamespace(messages=[], project=None, repository=None),
+            SimpleNamespace(intent="chat"),
+        )
     assert answer is None
-    start_ollama.assert_called_once()
+    assert service._last_local_llm_status["available"] is False
+    assert service._last_local_llm_status["reason"] == "configuration_incomplete"
+
+
+def test_mobile_local_llm_uses_exact_configured_model_and_exposes_provenance(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+    from core.providers.local.ollama_adapter import OllamaProvider
+
+    service = MobileConversationService(ConversationStore(tmp_path / "conversations.json"))
+    monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "exact-model:7b")
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)
+    ))
+    observed = {}
+    def healthy(provider):
+        return {"available": True, "models": ["other:latest", "exact-model:7b"], "model": "exact-model:7b"}
+    def generated(provider, messages, **kwargs):
+        observed["model"] = provider.config["model"]
+        return {
+            "response": "resposta local real",
+            "provenance": {
+                "provider": "ollama", "model": "exact-model:7b",
+                "transport": "http", "scope": "loopback_only",
+            },
+        }
+    with patch.object(OllamaProvider, "check_health", healthy), patch.object(
+        OllamaProvider, "generate_with_metadata", generated
+    ):
+        answer = service._try_local_llm(
+            SimpleNamespace(messages=[], project=None, repository=None),
+            SimpleNamespace(intent="chat"),
+        )
+    assert answer == "resposta local real"
+    assert observed["model"] == "exact-model:7b"
+    assert service._last_local_llm_status["provenance"]["model"] == "exact-model:7b"
+
+
+def test_mobile_local_llm_invalid_remote_host_is_rejected_without_probe(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+    from core.providers.local.ollama_adapter import OllamaProvider
+
+    service = MobileConversationService(ConversationStore(tmp_path / "conversations.json"))
+    monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://192.168.1.25:11434")
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "exact-model:7b")
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=2_000_000_000)
+    ))
+    with patch.object(OllamaProvider, "check_health", side_effect=AssertionError("network probe")):
+        answer = service._try_local_llm(
+            SimpleNamespace(messages=[], project=None, repository=None),
+            SimpleNamespace(intent="chat"),
+        )
+    assert answer is None
+    assert service._last_local_llm_status["reason"] == "invalid_configuration"
 
 
 def test_pc_cockpit_e2e_ping_stays_chat_only_and_survives_store_reload(tmp_path: Path, monkeypatch):

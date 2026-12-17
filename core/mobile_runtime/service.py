@@ -9,9 +9,6 @@ import threading
 import time
 import unicodedata
 from uuid import uuid4
-import subprocess
-import urllib.error
-import urllib.request
 from typing import Any
 
 from .intent import IntentInterpreter
@@ -30,6 +27,7 @@ class MobileConversationService:
         self.auto_help_worker = None
         self._provider_rate_control = None
         self._provider_rate_lock = threading.Lock()
+        self._last_local_llm_status: dict[str, Any] | None = None
 
     def create_thread(self, title: str = "Nova conversa", **kwargs: Any) -> dict[str, Any]:
         return self.store.create_thread(title, **kwargs).to_dict()
@@ -473,6 +471,8 @@ class MobileConversationService:
             "auto_help_request_id": auto_help_request_id,
             "source": "dgm-mat-mobile-runtime",
         }
+        if self._last_local_llm_status is not None:
+            assistant_metadata["local_provider"] = dict(self._last_local_llm_status)
         if followup_metadata:
             assistant_metadata["followup"] = followup_metadata
             if effective_goal != content:
@@ -691,105 +691,78 @@ class MobileConversationService:
             return None
 
     def _try_local_llm(self, thread: Any, intent: IntentResult) -> str | None:
-        # Fail safe: local inference may use an already-running Ollama instance,
-        # but must not start a background process unless explicitly opted in.
-        mode = os.getenv("DGM_MOBILE_LOCAL_LLM", "manual").strip().lower()
-        if mode not in {"off", "manual", "auto"}:
-            mode = "manual"
-        if mode == "off":
-            return None
-
-        # The current PC has only ~3 GB RAM. Do not start/load Ollama when the
-        # operating system cannot safely provide at least 1.2 GB to the model.
-        try:
-            import psutil
-            if psutil.virtual_memory().available < 1_200_000_000:
-                return None
-        except ImportError:
-            return None
-
-        model = os.getenv("DGM_OLLAMA_MODEL", "")
-        if not model:
-            model = self._select_installed_model(intent)
-        if not model:
-            return None
-
-        try:
-            if not self._ollama_available():
-                if mode != "auto":
-                    return None
-                self._start_ollama()
-            if not self._ollama_available():
-                return None
-
-            history = thread.messages[-10:]
-            transcript = "\n".join(
-                f"{message.role.upper()}: {message.content}" for message in history
-            )
-            prompt = (
-                "You are the lightweight local assistant inside DGM-MAT. "
-                "Reply in European Portuguese. Preserve the user's intent. "
-                "Do not claim an action was executed unless the runtime explicitly says so. "
-                "Be concise on this low-memory PC.\n\n"
-                f"Detected intent: {intent.intent}\n"
-                f"Project: {thread.project or 'unknown'}\n"
-                f"Repository: {thread.repository or 'unknown'}\n"
-                f"Conversation:\n{transcript}\n\n"
-                "Assistant:"
-            )
-            request = urllib.request.Request(
-                "http://127.0.0.1:11434/api/generate",
-                data=json.dumps({
-                    "model": model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"num_ctx": 4096, "temperature": 0.2},
-                }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=45) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            answer = str(payload.get("response") or "").strip()
-            return answer or None
-        except (OSError, ValueError, urllib.error.URLError, subprocess.SubprocessError):
-            return None
-
-    def _ollama_available(self) -> bool:
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=2):
-                return True
-        except OSError:
-            return False
-
-    def _start_ollama(self) -> None:
-        executable = os.path.expandvars(
-            r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"
+        """Use only the explicitly enabled, bounded loopback Ollama provider."""
+        from core.providers.local.ollama_adapter import (
+            OllamaError,
+            OllamaNotConfiguredError,
+            OllamaProvider,
         )
-        if not os.path.exists(executable):
-            return
-        try:
-            subprocess.Popen(
-                [executable, "serve"],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            return
 
-    def _select_installed_model(self, intent: IntentResult) -> str | None:
-        preferred = (
-            ["qwen2.5-coder:1.5b", "deepseek-r1:1.5b", "qwen2.5:1.5b"]
-            if intent.intent in {"implement", "repair", "audit"}
-            else ["llama3.2:1b", "qwen2.5:1.5b", "gemma2:2b"]
-        )
+        self._last_local_llm_status = {
+            "provider": "ollama", "available": False,
+            "reason": "not_checked", "provenance": None,
+        }
         try:
-            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as response:
-                names = {item.get("name") for item in json.loads(response.read().decode("utf-8")).get("models", [])}
-            for model in preferred:
-                if model in names:
-                    return model
-        except (OSError, ValueError):
+            provider = OllamaProvider.from_environment()
+        except OllamaNotConfiguredError as exc:
+            reason = "disabled" if "ENABLED" in str(exc) else "configuration_incomplete"
+            self._last_local_llm_status.update({"reason": reason, "error": str(exc)})
             return None
-        return None
+        except (TypeError, ValueError) as exc:
+            self._last_local_llm_status.update({
+                "reason": "invalid_configuration", "error": str(exc),
+            })
+            return None
+
+        health = provider.check_health()
+        if health.get("available") is not True:
+            self._last_local_llm_status.update({
+                "reason": health.get("error_code") or "provider_unavailable",
+                "model": health.get("model"),
+                "error": health.get("error"),
+            })
+            return None
+
+        history = thread.messages[-10:]
+        transcript = "\\n".join(
+            f"{message.role.upper()}: {message.content}" for message in history
+        )
+        prompt = (
+            "You are the lightweight local assistant inside DGM-MAT. "
+            "Reply in European Portuguese. Preserve the user's intent. "
+            "Do not claim an action was executed unless the runtime explicitly says so.\\n\\n"
+            f"Detected intent: {intent.intent}\\n"
+            f"Project: {thread.project or 'unknown'}\\n"
+            f"Repository: {thread.repository or 'unknown'}\\n"
+            f"Conversation:\\n{transcript}\\n\\nAssistant:"
+        )[-11000:]
+        try:
+            generated = provider.generate_with_metadata([
+                {
+                    "role": "system",
+                    "content": "Responde em Português de Portugal. Não afirmes ações não executadas.",
+                },
+                {"role": "user", "content": prompt},
+            ], num_ctx=1024, num_predict=256)
+            answer = generated.get("response") if isinstance(generated, dict) else None
+            provenance = generated.get("provenance") if isinstance(generated, dict) else None
+            if not isinstance(answer, str) or not answer.strip() or not isinstance(provenance, dict):
+                self._last_local_llm_status.update({
+                    "reason": "invalid_provider_response",
+                    "model": provider.config.get("model"),
+                })
+                return None
+            self._last_local_llm_status.update({
+                "available": True,
+                "reason": "ready",
+                "model": provider.config.get("model"),
+                "provenance": provenance,
+            })
+            return answer.strip()
+        except (OllamaError, ValueError) as exc:
+            self._last_local_llm_status.update({
+                "reason": type(exc).__name__,
+                "model": provider.config.get("model"),
+                "error": str(exc),
+            })
+            return None
