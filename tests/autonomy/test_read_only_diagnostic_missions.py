@@ -1,9 +1,16 @@
+import os
+
 import pytest
 
 from core.autonomy.mission_engine import MissionEngine
 from core.autonomy.mission_intent_router import classify_mission_intent
 from core.autonomy.mission_models import MissionStatus
 from core.operations.command_executor import CommandExecutor
+
+# A drive-less "/test-bin/..." is absolute on POSIX but not on Windows, where
+# the hardened resolver rightly rejects it. Use a platform-absolute fake bin
+# outside both the repo cwd and the tmp allowed root.
+_FAKE_BIN = "C:/test-bin" if os.name == "nt" else "/test-bin"
 
 
 @pytest.mark.parametrize(
@@ -54,7 +61,7 @@ def _make_test_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(
         engine.command_executor,
         "which",
-        lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh", "ollama", "claude"} else None,
+        lambda name: f"{_FAKE_BIN}/{name}" if name in {"powershell", "pwsh", "ollama", "claude"} else None,
     )
     monkeypatch.setattr(engine, "_sync_state", lambda mission: None)
     monkeypatch.setattr(engine, "_emit_mission_result", lambda mission, result: None)
@@ -71,7 +78,7 @@ def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_p
 
     calls = []
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         calls.append(command_id)
         return {
             "schema": "dgm-mat.command-result.v1",
@@ -113,7 +120,7 @@ def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_p
 def test_malformed_executor_evidence_envelope_never_finishes_as_completed(tmp_path, monkeypatch):
     engine = _make_test_engine(tmp_path, monkeypatch)
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         return {
             "schema": "dgm-mat.command-result.v1",
             "command_id": "claude.status",
@@ -150,7 +157,7 @@ def test_diagnostic_failure_never_finishes_mission_as_completed(
 ):
     engine = _make_test_engine(tmp_path, monkeypatch)
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         return {
             "schema": "dgm-mat.command-result.v1",
             "command_id": command_id,
@@ -179,7 +186,7 @@ def test_diagnostic_readiness_checks_command_without_running_it(tmp_path):
     calls = []
     executor = CommandExecutor(
         allowed_roots=[tmp_path],
-        which=lambda name: f"/test-bin/{name}" if name in {"powershell", "pwsh"} else None,
+        which=lambda name: f"{_FAKE_BIN}/{name}" if name in {"powershell", "pwsh"} else None,
         runner=lambda *args, **kwargs: calls.append((args, kwargs)),
     )
 
@@ -248,7 +255,7 @@ def test_each_host_diagnostic_waits_when_its_executable_is_missing(
     monkeypatch.setattr(
         engine.command_executor,
         "which",
-        lambda name: None if name in {missing_executable, "pwsh"} else f"/test-bin/{name}",
+        lambda name: None if name in {missing_executable, "pwsh"} else f"{_FAKE_BIN}/{name}",
     )
 
     mission = engine.create_mission(goal, "Missing executable readiness matrix")

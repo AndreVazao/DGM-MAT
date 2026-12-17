@@ -1368,7 +1368,12 @@ class MissionEngine:
             raise ValueError(f"No diagnostic command is registered for intent: {intent_name}")
 
         started = time.monotonic()
-        observation = self.command_executor.execute(command_id)
+        readiness = mission.metadata.get("executor_readiness", {}).get("command_readiness")
+        if not isinstance(readiness, dict) or readiness.get("status") != "READY":
+            raise RuntimeError(
+                f"Read-only diagnostic {command_id} has no persisted safe executable readiness; execution refused."
+            )
+        observation = self.command_executor.execute(command_id, readiness=readiness)
         if not isinstance(observation, dict):
             raise RuntimeError(f"Read-only diagnostic {command_id} returned an invalid observation.")
 
