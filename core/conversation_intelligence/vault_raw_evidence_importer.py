@@ -19,7 +19,7 @@ _SUPPORTED_SCHEMAS = {
 }
 _MAX_FILES = 100
 _MAX_FILE_BYTES = 2 * 1024 * 1024
-_MAX_TOTAL_BYTES = 16 *  1024 * 1024
+_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 _MAX_MESSAGES = 5000
 _MAX_MESSAGE_CHARS = 100_000
 _MAX_TOTAL_TEXT_CHARS = 10_000_000
@@ -124,7 +124,7 @@ class VaultRawEvidenceImporter:
                         raise ValueError("Vault raw import exceeds the 100-file batch limit")
         return sorted(set(candidates), key=lambda path: str(path).casefold())
 
-    def _parse_source(self, path: Path, raw: bytes, project_id: str) -> dict[str, Any]:
+    def _parse_source(self, path: Path, raw: bytes, project_id: str) -> dict[str, Any] | None:
         try:
             payload = json.loads(raw.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -135,7 +135,8 @@ class VaultRawEvidenceImporter:
             return None
         relative = path.relative_to(self.root).as_posix()
         parts = Path(relative).parts
-        if len(parts) >= 3 and parts[0] == "projects" and parts[1] != project_id:
+        expected_folder = re.sub(r"[^a-zA-Z0-9._-]+", "-", project_id).strip(".-_").lower()
+        if len(parts) >= 3 and parts[0] == "projects" and parts[1] != expected_folder:
             raise ValueError("Vault source belongs to a different project; no records were written")
 
         if payload["schema"] == "dgm-mat.vault-conversation.v1":
@@ -245,6 +246,15 @@ class VaultRawEvidenceImporter:
         for source in prepared:
             unique_sources.setdefault(source["source_sha256"], source)
         prepared = list(unique_sources.values())
+        batch_message_count = sum(len(source["messages"]) for source in prepared)
+        batch_text_chars = sum(
+            len(message["message_text"])
+            for source in prepared for message in source["messages"]
+        )
+        if batch_message_count > _MAX_MESSAGES:
+            raise ValueError("Vault import exceeds the 5000-message batch limit")
+        if batch_text_chars > _MAX_TOTAL_TEXT_CHARS:
+            raise ValueError("Vault import exceeds the 10,000,000-character batch limit")
 
         self._ensure_schema()
         inserted_sources = 0
