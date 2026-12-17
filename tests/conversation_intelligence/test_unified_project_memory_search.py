@@ -4,6 +4,8 @@ import hashlib
 import json
 import sqlite3
 
+import pytest
+
 from core.conversation_intelligence.knowledge_store import ConversationKnowledgeStore
 from core.conversation_intelligence.models import AIProposal, UserDecision, UserIntent, VerifiedFact
 from core.conversation_intelligence.project_memory_search import ProjectScopedMemorySearch
@@ -150,9 +152,9 @@ def test_unified_search_is_bounded_and_reports_unavailable_store(tmp_path):
     assert result["stores_unavailable"] == ["cognition"]
     assert any(store["name"] == "cognition" and store["status"] == "unavailable" for store in result["stores"])
 
-    with __import__("pytest").raises(ValueError, match="between 1 and 50"):
+    with pytest.raises(ValueError, match="between 1 and 50"):
         search.search(project_id="alpha", query="bounded", limit=51)
-    with __import__("pytest").raises(ValueError, match="unsupported"):
+    with pytest.raises(ValueError, match="unsupported"):
         search.search(project_id="alpha", query="bounded", kind="unknown")
 
 
@@ -171,13 +173,19 @@ def test_unified_search_does_not_create_or_mutate_store_schema(tmp_path):
             ).fetchall()
 
     before = snapshot(database)
+    raw_before = snapshot(importer.database_path)
+    archive_before = (raw_root / "projects" / "alpha" / "conversations" / "source.json").read_bytes()
     result = UnifiedProjectMemorySearch(
         knowledge_stores=[("cognition", database)],
         raw_importer=importer,
     ).search(project_id="alpha", query="Unified phrase")
     after = snapshot(database)
+    raw_after = snapshot(importer.database_path)
+    archive_after = (raw_root / "projects" / "alpha" / "conversations" / "source.json").read_bytes()
     assert result["read_only"] is True
     assert before == after
+    assert raw_before == raw_after
+    assert archive_before == archive_after
     assert ProjectScopedMemorySearch(database, read_only=True).search(
         project_id="beta", query="Unified phrase"
     )["count"] == 0

@@ -87,9 +87,9 @@ class UnifiedProjectMemorySearch:
                     project_id=project, query=query, limit=_MAX_STORE_RESULTS,
                 )
                 raw_status = raw_result.get("status", "unknown")
-                if raw_status == "index_unavailable":
-                    raw_status = "index_unavailable"
-                elif raw_status not in {"ok", "no_results", "empty_query"}:
+                if raw_status in {"ok", "no_results", "empty_query"}:
+                    raw_status = "searched"
+                elif raw_status != "index_unavailable":
                     raw_status = "unavailable"
                 for raw in raw_result.get("items", []):
                     matched = self._matches(raw.get("text", ""), tokens)
