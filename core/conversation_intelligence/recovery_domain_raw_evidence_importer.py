@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -100,7 +102,18 @@ class RecoveryDomainRawEvidenceImporter:
         if size <= 0 or total_source_bytes > _MAX_LEDGER_BYTES:
             raise ValueError("RecoveryLedger database and WAL exceed the 16 MiB limit")
 
-        db = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        # Open a bounded private copy: a read-only WAL open of the original
+        # would create -wal/-shm sidecars beside the source, mutating its
+        # directory despite the source_modified=False contract.
+        snapshot_dir = tempfile.TemporaryDirectory(prefix="dgm-ledger-snapshot-")
+        snapshot = Path(snapshot_dir.name) / resolved.name
+        shutil.copyfile(resolved, snapshot)
+        if wal_path.is_file():
+            shutil.copyfile(wal_path, Path(str(snapshot) + "-wal"))
+        if snapshot.stat().st_size != size:
+            snapshot_dir.cleanup()
+            raise ValueError("RecoveryLedger source changed while being read")
+        db = sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA query_only=ON")
@@ -146,6 +159,7 @@ class RecoveryDomainRawEvidenceImporter:
                         raise ValueError("Recovery/domain import exceeds the 5000-record limit")
         finally:
             db.close()
+            snapshot_dir.cleanup()
         return resolved.name, records, total_source_bytes
 
     def _read_domain_files(self) -> tuple[list[dict[str, Any]], int]:

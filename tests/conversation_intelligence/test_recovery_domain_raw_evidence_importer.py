@@ -54,7 +54,16 @@ def _importer(tmp_path, ledger_path, memory, vault=None):
 def test_imports_recovery_ledger_tables_and_domain_file_as_raw_unclassified(tmp_path):
     ledger, memory = _sources(tmp_path)
     importer = _importer(tmp_path, ledger, memory)
+    sidecars_before = {
+        suffix: (tmp_path / f"recovery-ledger.sqlite3{suffix}").exists()
+        for suffix in ("-wal", "-shm")
+    }
     result = importer.import_sources(project_id="DGM-MAT", operator_subject="trusted-operator")
+    # Reading the ledger must not create WAL sidecars beside the source.
+    assert {
+        suffix: (tmp_path / f"recovery-ledger.sqlite3{suffix}").exists()
+        for suffix in ("-wal", "-shm")
+    } == sidecars_before
     assert result["status"] == "completed"
     assert result["classification"] == "raw_unclassified"
     assert result["kind"] is None
@@ -77,9 +86,15 @@ def test_imports_recovery_ledger_tables_and_domain_file_as_raw_unclassified(tmp_
     assert item["classification"] == "unclassified"
     assert item["verified_fact"] is False
 
-    ledger_hit = importer.raw_importer.search(
+    ledger_hits = importer.raw_importer.search(
         project_id="dgm-mat", query="Raw recovery source", limit=20
-    )["items"][0]
+    )["items"]
+    # Raw search is token-OR: cursor/event rows also match some tokens, so
+    # select the recovery_sources record explicitly instead of assuming order.
+    ledger_hit = next(
+        hit for hit in ledger_hits
+        if hit["provenance"]["source_ref"].endswith("#recovery_sources")
+    )
     assert ledger_hit["provenance"]["source_kind"] == "recovery_ledger"
     assert ledger_hit["provenance"]["source_ref"].endswith("#recovery_sources")
     assert ledger_hit["provenance"]["source_record_id"] == "chatgpt:conversation-17"
