@@ -92,8 +92,13 @@ class RecoveryDomainRawEvidenceImporter:
             raise FileNotFoundError("RecoveryLedger database is unavailable or unsafe")
         resolved = path.resolve(strict=True)
         size = resolved.stat().st_size
-        if size <= 0 or size > _MAX_LEDGER_BYTES:
-            raise ValueError("RecoveryLedger database is empty or exceeds the 16 MiB limit")
+        wal_path = Path(str(resolved) + "-wal")
+        if wal_path.is_symlink():
+            raise ValueError("RecoveryLedger WAL sidecar must not be a symlink")
+        wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+        total_source_bytes = size + wal_size
+        if size <= 0 or total_source_bytes > _MAX_LEDGER_BYTES:
+            raise ValueError("RecoveryLedger database and WAL exceed the 16 MiB limit")
 
         db = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=5.0)
         db.row_factory = sqlite3.Row
@@ -106,8 +111,8 @@ class RecoveryDomainRawEvidenceImporter:
             }
             records: list[dict[str, Any]] = []
             expected_tables = set(_LEDGER_TABLES)
-            if not expected_tables.issubset(tables):
-                raise ValueError("RecoveryLedger schema is incomplete")
+            if tables - {"sqlite_sequence"} != expected_tables:
+                raise ValueError("RecoveryLedger schema is incomplete or contains unknown tables")
             for table, expected_columns in _LEDGER_TABLES.items():
                 actual = tuple(
                     row["name"] for row in db.execute(f"PRAGMA table_info({table})").fetchall()
@@ -141,7 +146,7 @@ class RecoveryDomainRawEvidenceImporter:
                         raise ValueError("Recovery/domain import exceeds the 5000-record limit")
         finally:
             db.close()
-        return resolved.name, records, size
+        return resolved.name, records, total_source_bytes
 
     def _read_domain_files(self) -> tuple[list[dict[str, Any]], int]:
         folder = self.memory_directory
@@ -161,6 +166,8 @@ class RecoveryDomainRawEvidenceImporter:
             match = _DOMAIN_FILE.fullmatch(item.name)
             if match and match.group(1) in _DOMAINS:
                 candidates.append(item)
+            elif any(item.name.startswith(domain + "_") for domain in _DOMAINS):
+                raise ValueError("Domain memory filename is malformed")
         candidates.sort(key=lambda item: item.name.casefold())
         if len(candidates) > _MAX_DOMAIN_FILES:
             raise ValueError("Domain memory import exceeds the 100-file limit")
