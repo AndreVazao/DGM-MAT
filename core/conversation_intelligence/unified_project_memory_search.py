@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -76,12 +77,12 @@ class UnifiedProjectMemorySearch:
 
         # Raw Vault records and their explicit classifications share one
         # physical store. The classified form wins for the same source message.
-        raw_importer = self._raw_importer or VaultRawEvidenceImporter()
-        raw_path = raw_importer.database_path
         raw_status = "not_present"
         raw_count = 0
-        if raw_path.is_file():
-            try:
+        try:
+            raw_importer = self._raw_importer or VaultRawEvidenceImporter()
+            raw_path = raw_importer.database_path
+            if raw_path.is_file():
                 raw_result = raw_importer.search(
                     project_id=project, query=query, limit=_MAX_STORE_RESULTS,
                 )
@@ -112,10 +113,8 @@ class UnifiedProjectMemorySearch:
                     })
                     raw_count += 1
 
-                if kind in (None, "user_intent", "ai_proposal", "user_decision"):
+                if kind != "verified_fact":
                     for classification_kind in ("user_intent", "ai_proposal", "user_decision"):
-                        if kind is not None and classification_kind != kind:
-                            continue
                         classified = raw_importer.search_classified(
                             project_id=project,
                             kind=classification_kind,
@@ -137,6 +136,8 @@ class UnifiedProjectMemorySearch:
                                 str(entry.get("message_id") or ""),
                             )
                             classified_message_keys.add(key)
+                            if kind not in (None, classification_kind):
+                                continue
                             results.append({
                                 **entry,
                                 "kind": classification_kind,
@@ -162,16 +163,16 @@ class UnifiedProjectMemorySearch:
                 })
                 if raw_status in {"unavailable", "index_unavailable"}:
                     unavailable.append("raw_vault")
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                stores.append({
-                    "name": "raw_vault",
-                    "status": "unavailable",
-                    "error": type(exc).__name__,
-                    "records_returned_before_deduplication": 0,
-                })
-                unavailable.append("raw_vault")
-        else:
-            stores.append({"name": "raw_vault", "status": "not_present", "records_returned_before_deduplication": 0})
+            else:
+                stores.append({"name": "raw_vault", "status": "not_present", "records_returned_before_deduplication": 0})
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            stores.append({
+                "name": "raw_vault",
+                "status": "unavailable",
+                "error": type(exc).__name__,
+                "records_returned_before_deduplication": 0,
+            })
+            unavailable.append("raw_vault")
 
         # Suppress the raw row whenever its explicit classification is present.
         if classified_message_keys:
@@ -191,16 +192,23 @@ class UnifiedProjectMemorySearch:
             knowledge_stores = self._knowledge_stores
             if knowledge_stores is None:
                 knowledge_stores = project_memory_store_paths()
-            for store_name, database in knowledge_stores:
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            knowledge_stores = []
+            stores.append({
+                "name": "knowledge_store_discovery",
+                "status": "unavailable",
+                "error": type(exc).__name__,
+                "records_returned_before_deduplication": 0,
+            })
+            unavailable.append("knowledge_store_discovery")
+
+        for store_name, database in knowledge_stores:
+            try:
                 path = Path(database)
                 if not path.is_file():
                     stores.append({"name": store_name, "status": "not_present", "records_returned_before_deduplication": 0})
                     continue
-                if ProjectScopedMemorySearch.store_requires_existing_shm(path):
-                    stores.append({"name": store_name, "status": "unavailable", "records_returned_before_deduplication": 0})
-                    unavailable.append(store_name)
-                    continue
-                if ProjectScopedMemorySearch.store_is_unreadable(path):
+                if ProjectScopedMemorySearch.store_requires_existing_shm(path) or ProjectScopedMemorySearch.store_is_unreadable(path):
                     stores.append({"name": store_name, "status": "unavailable", "records_returned_before_deduplication": 0})
                     unavailable.append(store_name)
                     continue
@@ -211,9 +219,7 @@ class UnifiedProjectMemorySearch:
                     stores.append({"name": store_name, "status": "not_requested_by_kind_filter", "records_returned_before_deduplication": 0})
                     continue
                 found = ProjectScopedMemorySearch(path, read_only=True).search(
-                    project_id=project,
-                    query=query,
-                    limit=_MAX_STORE_RESULTS,
+                    project_id=project, query=query, limit=_MAX_STORE_RESULTS,
                 )
                 store_status = found.get("status", "unknown")
                 count = 0
@@ -240,14 +246,14 @@ class UnifiedProjectMemorySearch:
                 })
                 if store_status == "index_unavailable":
                     unavailable.append(store_name)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            stores.append({
-                "name": "knowledge_store_discovery",
-                "status": "unavailable",
-                "error": type(exc).__name__,
-                "records_returned_before_deduplication": 0,
-            })
-            unavailable.append("knowledge_store_discovery")
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                stores.append({
+                    "name": store_name,
+                    "status": "unavailable",
+                    "error": type(exc).__name__,
+                    "records_returned_before_deduplication": 0,
+                })
+                unavailable.append(store_name)
 
         results.sort(key=self._sort_key)
         page = results[:limit]
