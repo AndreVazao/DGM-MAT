@@ -84,6 +84,14 @@ class CommandExecutor:
             ],
         }
 
+    @staticmethod
+    def _is_relative_to(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
     def _is_excluded_executable(self, path: Path) -> bool:
         try:
             resolved = path.resolve(strict=True)
@@ -113,7 +121,8 @@ class CommandExecutor:
     def _candidate_names(self, name: str) -> tuple[str, ...]:
         if self.platform != "nt":
             return (name,)
-        extensions = tuple(ext.strip().lower() for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+        raw_pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        extensions = tuple(ext.strip().lower() for ext in raw_pathext.split(";")
                            if ext.strip().startswith("."))
         return (name,) if Path(name).suffix else tuple(name + ext for ext in extensions)
 
@@ -131,6 +140,12 @@ class CommandExecutor:
                     continue
                 for candidate_name in self._candidate_names(name):
                     candidate = directory / candidate_name
+                    if self.platform == "nt" and not candidate.exists():
+                        try:
+                            candidate = next(item for item in directory.iterdir()
+                                             if item.name.casefold() == candidate_name.casefold())
+                        except (OSError, StopIteration):
+                            continue
                     try:
                         resolved = candidate.resolve(strict=True)
                         if not resolved.is_file() or self._is_excluded_executable(resolved):
@@ -147,11 +162,21 @@ class CommandExecutor:
                 hinted = self.which(name)
                 if isinstance(hinted, str) and hinted:
                     path = Path(hinted)
-                    if path.is_absolute() and not self._is_excluded_executable(path):
+                    resolved_hint = path.resolve(strict=False) if path.is_absolute() else None
+                    safe_hint = bool(resolved_hint and resolved_hint.is_absolute())
+                    if safe_hint:
+                        for root in (Path.cwd().resolve(strict=False), *self.allowed_roots):
+                            try:
+                                resolved_hint.relative_to(root)
+                                safe_hint = False
+                                break
+                            except ValueError:
+                                pass
+                    if safe_hint:
                         try:
                             identity = self._executable_identity(path)
                         except (OSError, RuntimeError):
-                            identity = {"path": str(path.resolve(strict=False)), "test_double": True}
+                            identity = {"path": str(resolved_hint), "test_double": True}
                         return {"path": identity["path"], "identity": identity, "source": "injected_test_resolver"}
         return None
 
@@ -177,6 +202,12 @@ class CommandExecutor:
         if not isinstance(raw_path, str) or not Path(raw_path).is_absolute() or not isinstance(identity, dict):
             return False
         path = Path(raw_path)
+        if identity.get("test_double") and self._custom_which:
+            resolved = path.resolve(strict=False)
+            return resolved.is_absolute() and str(resolved) == identity.get("path") and not any(
+                self._is_relative_to(resolved, root)
+                for root in (Path.cwd().resolve(strict=False), *self.allowed_roots)
+            )
         if self._is_excluded_executable(path):
             return False
         try:
@@ -221,6 +252,10 @@ class CommandExecutor:
         if not spec.requires_target and target_path:
             raise CommandDenied("This command does not accept target_path.")
         resolution = self._resolution_for(command_id, readiness)
+        powershell_commands = {"system.summary", "engines.inventory", "software.inventory",
+                               "environment.path_diagnostics", "services.inventory", "process.top"}
+        if command_id in powershell_commands and resolution is None:
+            resolution = self._resolve_executable(("powershell", "pwsh"))
         if command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status"} and resolution is None:
             return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: safe executable resolution missing", started)
         if command_id == "git.status":
@@ -321,7 +356,9 @@ class CommandExecutor:
             raise CommandDenied("Command has no execution implementation.")
 
         try:
-            if command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status"} and not self._recheck_executable(resolution):
+            if (command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status",
+                               "software.inventory", "environment.path_diagnostics", "services.inventory", "process.top"}
+                    and not self._recheck_executable(resolution)):
                 return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: executable changed or became unsafe after readiness", started)
             completed = self.runner(
                 argv,
