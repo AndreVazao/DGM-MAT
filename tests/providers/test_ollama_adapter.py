@@ -222,6 +222,17 @@ def test_health_never_claims_available_for_unconfigured_provider():
     assert provider.health_metrics["last_check"] == 0
 
 
+def test_environment_proxy_settings_are_ignored_for_loopback(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://192.0.2.10:8888")
+    monkeypatch.setenv("HTTPS_PROXY", "http://192.0.2.10:8888")
+    monkeypatch.setenv("ALL_PROXY", "http://192.0.2.10:8888")
+    with _server() as (url, _handler):
+        provider = _provider(url)
+        health = provider.check_health()
+    assert health["available"] is True
+    assert health["model"] == "qwen2.5:1.5b"
+
+
 def test_health_rejects_redirect_without_following_location():
     with _server() as (url, handler):
         handler.redirect_tags = True
