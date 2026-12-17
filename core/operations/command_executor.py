@@ -360,13 +360,14 @@ class CommandExecutor:
             raise CommandDenied("Command has no execution implementation.")
 
         try:
+            execution_cwd = self._safe_cwd()
             if (command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status",
                                "software.inventory", "environment.path_diagnostics", "services.inventory", "process.top"}
                     and not self._recheck_executable(resolution)):
                 return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: executable changed or became unsafe after readiness", started)
             completed = self.runner(
                 argv,
-                cwd=str(self._safe_cwd()),
+                cwd=str(execution_cwd),
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
