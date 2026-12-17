@@ -290,3 +290,22 @@ def test_oversized_timestamp_rejected_before_database_creation(tmp_path):
     with pytest.raises(ValueError, match="timestamp"):
         importer.import_project("alpha")
     assert not importer.database_path.exists()
+
+
+def test_previously_bound_explicitly_assigned_pool_source_is_skipped_before_reassignment_validation(tmp_path):
+    root = tmp_path / "vault"
+    _project_source(root, "alpha", text="alpha independent source")
+    pool_sha = _pool_source(
+        root,
+        text="beta-only explicitly assigned evidence",
+        assignment={"project_id": "beta", "status": "explicit"},
+    )
+    importer = VaultRawEvidenceImporter(root)
+
+    importer.import_project("beta", selected_pool_source_sha256=[pool_sha])
+    result = importer.import_project("alpha", selected_pool_source_sha256=[pool_sha])
+
+    assert result["messages_imported"] == 1
+    assert result["sources_ignored_already_bound"] == 1
+    assert result["ignored_already_bound"][0]["bound_project_id"] == "beta"
+    assert importer.search(project_id="alpha", query="beta-only")["count"] == 0
