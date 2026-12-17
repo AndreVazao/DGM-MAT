@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.api.repository_learning_api import repository_learning_service
 from core.conversation_intelligence.telescope_archive_importer import TelescopeArchiveImporter
@@ -33,6 +34,15 @@ class VaultRawImportRequest(BaseModel):
     selected_pool_source_sha256: list[str] = Field(default_factory=list, max_length=100)
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("selected_pool_source_sha256")
+    @classmethod
+    def validate_pool_source_selection(cls, values: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in values):
+            raise ValueError("Selected shared-pool source identifiers must be SHA-256 hex digests")
+        if len({value.casefold() for value in values}) != len(values):
+            raise ValueError("Duplicate shared-pool source selections are not allowed")
+        return values
 
 
 def _require_vault_operator(request: Request) -> None:
