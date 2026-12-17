@@ -93,11 +93,15 @@ class CommandExecutor:
             return False
 
     def _is_excluded_executable(self, path: Path) -> bool:
+        roots = (Path.cwd().resolve(strict=False), *self.allowed_roots)
+        lexical = path.absolute()
+        if any(self._is_relative_to(lexical, root) for root in roots):
+            return True
         try:
             resolved = path.resolve(strict=True)
         except (OSError, RuntimeError):
             return True
-        for root in (Path.cwd().resolve(strict=False), *self.allowed_roots):
+        for root in roots:
             try:
                 resolved.relative_to(root)
                 return True
@@ -110,7 +114,7 @@ class CommandExecutor:
         resolved = path.resolve(strict=True)
         info = resolved.stat()
         return {"path": str(resolved), "device": int(info.st_dev), "inode": int(info.st_ino),
-                "size": int(info.st_size), "mtime_ns": int(info.st_mtime_ns),
+                "size": int(info.st_size), "mtime_ns": int(info.st_mtime_ns), "ctime_ns": int(info.st_ctime_ns),
                 "mode": int(stat.S_IMODE(info.st_mode))}
 
     def _path_entries(self) -> list[str]:
@@ -130,7 +134,7 @@ class CommandExecutor:
         for name in names:
             for entry in self._path_entries():
                 directory = Path(entry).expanduser()
-                if not directory.is_absolute():
+                if not directory.is_absolute() or self._is_excluded_executable(directory):
                     continue
                 try:
                     directory = directory.resolve(strict=True)
