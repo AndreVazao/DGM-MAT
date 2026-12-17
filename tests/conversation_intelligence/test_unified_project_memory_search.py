@@ -269,6 +269,13 @@ def test_unified_search_suppresses_raw_when_classification_resolution_is_unavail
         project_id="alpha", query="Unified phrase", limit=20
     )
     assert result["classification_resolution"]["status"] == "incomplete"
-    assert result["status"] == "partial_store_unavailable"
+    # No other store contributes results, so this is store_unavailable, not partial.
+    assert result["status"] == "store_unavailable"
     assert not any(item["kind"] == "raw_source_evidence" for item in result["items"])
     assert "raw_vault" in result["stores_unavailable"]
+    fact_only = UnifiedProjectMemorySearch(knowledge_stores=[], raw_importer=importer).search(
+        project_id="alpha", query="Unified phrase", kind="verified_fact"
+    )
+    raw_store = [store for store in fact_only["stores"] if store["name"] == "raw_vault"][0]
+    assert raw_store["status"] != "searched"
+    assert "raw_vault" in fact_only["stores_unavailable"]

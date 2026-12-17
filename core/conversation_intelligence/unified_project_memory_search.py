@@ -212,6 +212,9 @@ class UnifiedProjectMemorySearch:
                 unavailable.append("raw_vault")
             if raw_status not in {"unavailable", "index_unavailable", "classification_index_unavailable"}:
                 raw_status = "classification_resolution_incomplete"
+            for store in stores:
+                if store.get("name") == "raw_vault" and store.get("status") == "searched":
+                    store["status"] = raw_status
 
         # Suppress the raw row whenever its explicit classification is present.
         if classified_message_keys:
