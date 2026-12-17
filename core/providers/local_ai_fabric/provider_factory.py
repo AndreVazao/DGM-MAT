@@ -8,10 +8,20 @@ class LocalAIFabric:
     Unified access layer for local AI providers.
     """
     def __init__(self):
-        self.providers = {
-            "ollama": OllamaAdapter(),
-            "open_webui": OpenWebUIAdapter()
-        }
+        self.providers = {"open_webui": OpenWebUIAdapter()}
+        import os
+        if (
+            os.getenv("DGM_OLLAMA_ENABLED", "0").strip() == "1"
+            and os.getenv("DGM_OLLAMA_BASE_URL", "").strip()
+            and os.getenv("DGM_OLLAMA_MODEL", "").strip()
+        ):
+            try:
+                adapter = OllamaAdapter()
+                if adapter.provider.config.get("configured") is True:
+                    self.providers["ollama"] = adapter
+            except (TypeError, ValueError):
+                # Unsafe or incomplete local configuration is never registered.
+                pass
 
     def get_provider(self, name: str):
         return self.providers.get(name)
