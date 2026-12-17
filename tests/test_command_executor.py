@@ -356,8 +356,8 @@ def test_relative_and_empty_path_entries_are_ignored(tmp_path, monkeypatch, rela
     assert ready["status"] == "WAITING_FOR_CAPABILITY" and ready["reason_code"] == "COMMAND_UNAVAILABLE"
 
 
-@pytest.mark.parametrize("pathext", [".EXE;.CMD;.BAT", ".CMD;.BAT", ".BAT;.EXE", ""])
-def test_windows_pathext_never_selects_planted_cwd_or_allowed_root(tmp_path, monkeypatch, pathext):
+@pytest.mark.parametrize(("pathext", "expected"), [(".EXE;.CMD;.BAT", True), (".CMD;.BAT", False), (".BAT;.EXE", True), ("", True)])
+def test_windows_pathext_never_selects_planted_cwd_or_allowed_root(tmp_path, monkeypatch, pathext, expected):
     cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
     cwd.mkdir(); allowed.mkdir(); system.mkdir()
     _make_executable(cwd / "pwsh.EXE"); _make_executable(allowed / "pwsh.CMD")
@@ -366,6 +366,9 @@ def test_windows_pathext_never_selects_planted_cwd_or_allowed_root(tmp_path, mon
     monkeypatch.setenv("PATHEXT", pathext)
     ready = CommandExecutor(allowed_roots=[allowed], platform="nt").readiness("system.summary")
     assert ready["status"] == "READY" and Path(ready["executable_path"]) == legitimate.resolve()
+    calls = []; executor.runner = lambda argv, **kwargs: (calls.append(argv) or FakeCompleted())
+    result = executor.execute("system.summary", readiness=ready)
+    assert result["status"] == "passed" and calls[0][0] == str(legitimate.resolve())
 
 
 def test_readiness_resolution_is_reused_and_toctou_change_blocks_execution(tmp_path, monkeypatch):
