@@ -206,7 +206,7 @@ class CommandExecutor:
         if not isinstance(raw_path, str) or not Path(raw_path).is_absolute() or not isinstance(identity, dict):
             return False
         path = Path(raw_path)
-        if identity.get("test_double") and self._custom_which:
+        if identity.get("test_double") and self.which is not shutil.which:
             resolved = path.resolve(strict=False)
             return resolved.is_absolute() and str(resolved) == identity.get("path") and not any(
                 self._is_relative_to(resolved, root)
