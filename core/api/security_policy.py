@@ -114,6 +114,8 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("POST",), "/runtime/conversations/vault/raw-import", SecurityScope.OPERATOR, "Imports bounded local Vault messages as raw project-scoped evidence; no classification, providers or network."),
     RouteClassification(("GET",), "/runtime/conversations/vault/raw-pool", SecurityScope.OPERATOR, "Lists bounded shared-pool source digests for explicit operator selection; no transcript bodies."),
     RouteClassification(("GET",), "/runtime/conversations/vault/raw-search", SecurityScope.OPERATOR, "Read-only local search over raw Vault messages bound to one explicit project."),
+    RouteClassification(("POST",), "/runtime/conversations/vault/raw-classifications", SecurityScope.OPERATOR, "Explicit bounded operator classification of immutable raw Vault messages; no verified facts."),
+    RouteClassification(("GET",), "/runtime/conversations/vault/classified-search", SecurityScope.OPERATOR, "Read-only classified raw evidence search by explicit project, kind and provenance."),
     RouteClassification(("GET",), "/runtime/missions/{mission_id}", SecurityScope.LOCAL_CLIENT, "One durable mission checkpoint and result; read-only."),
     RouteClassification(("GET",), "/runtime/office/telemetry", SecurityScope.LOCAL_CLIENT, "Content-minimized read-only mission/queue telemetry for the virtual office."),
     RouteClassification(("POST",), "/runtime/organization/tasks", SecurityScope.OPERATOR, "Issues one fixed read-only task to a host-allowlisted specialist and persists its receipt."),

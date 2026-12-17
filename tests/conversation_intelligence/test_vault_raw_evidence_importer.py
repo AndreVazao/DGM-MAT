@@ -332,3 +332,153 @@ def test_unsupported_schema_source_is_reported_not_silently_zero(tmp_path):
     assert result["messages_imported"] == 0
     assert result["sources_skipped_unsupported"] == 1
     assert result["skipped_unsupported"][0]["reason"] == "unsupported_schema"
+
+
+def _classifiable_source(root, project="alpha"):
+    path = root / "projects" / project / "conversations" / "classifiable.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "dgm-mat.vault-conversation.v1",
+        "provider": "chatgpt",
+        "conversation_id": "classification-conversation",
+        "messages": [
+            {"message_id": "user-intent", "role": "user", "content": "Please add offline mode.", "sequence": 0},
+            {"message_id": "user-decision", "role": "user", "content": "I decide to keep offline mode.", "sequence": 1},
+            {"message_id": "assistant-proposal", "role": "assistant", "content": "I propose a bounded offline mode.", "sequence": 2},
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def test_explicit_classification_preserves_raw_provenance_and_searches_by_project_kind(tmp_path):
+    root = tmp_path / "vault"
+    source_sha = _classifiable_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    archive_path = root / "projects" / "alpha" / "conversations" / "classifiable.json"
+    archive_before = archive_path.read_bytes()
+    with sqlite3.connect(importer.database_path) as db:
+        raw_before = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,provenance_json "
+            "FROM raw_source_messages ORDER BY message_id"
+        ).fetchall()
+
+    result = importer.classify_messages(project_id="alpha", items=[
+        {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+         "message_id": "user-intent", "kind": "user_intent"},
+        {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+         "message_id": "assistant-proposal", "kind": "ai_proposal"},
+        {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+         "message_id": "user-decision", "kind": "user_decision"},
+    ], operator_subject="operator-1")
+
+    assert result["classified"] == 3
+    assert result["verified_facts_created"] == 0
+    assert result["raw_sources_modified"] == 0
+    assert archive_path.read_bytes() == archive_before
+    with sqlite3.connect(importer.database_path) as db:
+        raw_after = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,provenance_json "
+            "FROM raw_source_messages ORDER BY message_id"
+        ).fetchall()
+    assert raw_after == raw_before
+    assert importer.search(project_id="alpha", query="offline")["count"] == 3
+    intent = importer.search_classified(project_id="alpha", kind="user_intent", query="offline")
+    assert intent["count"] == 1
+    item = intent["items"][0]
+    assert item["kind"] == "user_intent"
+    assert item["verified_fact"] is False
+    assert item["text"] == "Please add offline mode."
+    assert item["source_sha256"] == source_sha
+    assert item["provenance"]["raw_provenance"]["source_sha256"] == source_sha
+    assert item["provenance"]["raw_provenance"]["message_id"] == "user-intent"
+    assert importer.search_classified(project_id="beta", kind="user_intent", query="offline")["count"] == 0
+    assert importer.search_classified(project_id="alpha", kind="ai_proposal", query="offline")["count"] == 1
+    assert importer.search_classified(project_id="alpha", kind="user_decision", query="offline")["count"] == 1
+
+
+def test_same_classification_is_idempotent_and_conflicting_reclassification_is_atomic(tmp_path):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawClassificationConflict
+
+    root = tmp_path / "vault"
+    source_sha = _classifiable_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    item = {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+            "message_id": "user-intent", "kind": "user_intent"}
+    first = importer.classify_messages(project_id="alpha", items=[item])
+    second = importer.classify_messages(project_id="alpha", items=[item])
+    assert first["classified"] == 1
+    assert second["classified"] == 0
+    assert second["already_classified_idempotent"] == 1
+
+    with sqlite3.connect(importer.database_path) as db:
+        before = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    with pytest.raises(VaultRawClassificationConflict, match="different explicit classification"):
+        importer.classify_messages(project_id="alpha", items=[
+            {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+             "message_id": "assistant-proposal", "kind": "ai_proposal"},
+            {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+             "message_id": "user-intent", "kind": "user_decision"},
+        ])
+    with sqlite3.connect(importer.database_path) as db:
+        after = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    assert after == before
+    assert importer.search_classified(project_id="alpha", kind="user_decision")["count"] == 0
+
+
+def test_role_kind_contradiction_fails_closed_and_batch_has_no_partial_writes(tmp_path):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawClassificationConflict
+
+    root = tmp_path / "vault"
+    source_sha = _classifiable_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    with sqlite3.connect(importer.database_path) as db:
+        before = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    with pytest.raises(VaultRawClassificationConflict, match="Role/kind contradiction"):
+        importer.classify_messages(project_id="alpha", items=[
+            {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+             "message_id": "user-intent", "kind": "user_intent"},
+            {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+             "message_id": "assistant-proposal", "kind": "user_decision"},
+        ])
+    with sqlite3.connect(importer.database_path) as db:
+        after = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    assert after == before == 0
+
+
+def test_missing_or_wrong_project_raw_message_is_rejected_without_classification_writes(tmp_path):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawClassificationNotFound
+
+    root = tmp_path / "vault"
+    source_sha = _classifiable_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    with sqlite3.connect(importer.database_path) as db:
+        before = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    item = {"source_sha256": source_sha, "conversation_id": "classification-conversation",
+            "message_id": "user-intent", "kind": "user_intent"}
+    with pytest.raises(VaultRawClassificationNotFound):
+        importer.classify_messages(project_id="beta", items=[item])
+    missing = {**item, "message_id": "does-not-exist"}
+    with pytest.raises(VaultRawClassificationNotFound):
+        importer.classify_messages(project_id="alpha", items=[missing])
+    with sqlite3.connect(importer.database_path) as db:
+        after = db.execute("SELECT COUNT(*) FROM raw_message_classifications").fetchone()[0]
+    assert after == before == 0
+
+
+def test_classification_batch_is_bounded_and_verified_fact_is_not_a_supported_kind(tmp_path):
+    importer = VaultRawEvidenceImporter(tmp_path / "vault")
+    with pytest.raises(ValueError, match="between 1 and 100"):
+        importer.classify_messages(project_id="alpha", items=[])
+    with pytest.raises(ValueError, match="between 1 and 100"):
+        importer.classify_messages(project_id="alpha", items=[{}] * 101)
+    with pytest.raises(ValueError, match="exactly"):
+        importer.classify_messages(project_id="alpha", items=[{
+            "source_sha256": "a" * 64, "conversation_id": "c", "message_id": "m",
+            "kind": "verified_fact",
+        }])
