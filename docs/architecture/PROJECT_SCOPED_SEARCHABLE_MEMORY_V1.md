@@ -20,8 +20,10 @@ Each database has its own project-binding and token-index tables. Results retain
 
 ## Explicit exclusions
 
-- Raw Vault provider archives, Chrome capture JSON, Telescope/recovery transcript bodies, and RecoveryLedger stores are excluded.
-- Legacy MemoryEngine domain JSON is excluded because it has no reliable project identity or typed provenance. MemoryEngine.search_memory explicitly logs that limitation and returns no results; it is not represented as a successful unified search.
+- Raw Vault provider archives, Chrome capture JSON and Telescope/recovery transcript bodies remain excluded unless imported through their dedicated bounded raw-evidence workflows.
+- RecoveryLedger rows and the four legacy MemoryEngine domain-file families can now be imported only through the OPERATOR-only `POST /runtime/memory/raw-import/recovery-domain` endpoint with an explicit `project_id`. The importer reads the RecoveryLedger SQLite tables in read-only mode and treats each legacy domain file as opaque UTF-8 text. This is intentional: `MemoryEngine.store_memory` currently writes `str(content)` to `.json` files, not JSON serialization, so the importer does not parse or reinterpret them.
+- The import uses the existing Vault raw-evidence SQLite store, SHA-256 provenance, source-record identities, preflight conflict detection and one write transaction. Imported records remain `raw_source_evidence`, unclassified and unverified. A source already bound to another project rejects the entire batch. The original RecoveryLedger and domain files are never modified.
+- Legacy `MemoryEngine.search_memory` remains disabled; it does not become an alternative search path. Imported records are visible only through the existing unified project search.
 - The Chrome/Vault knowledge database is searched if present, but its legacy rows remain invisible until explicitly bound. Suggested-project metadata from ingestion is not used to assign project identity.
 - No providers, embeddings, network services, paid APIs or external indexes are used.
 
