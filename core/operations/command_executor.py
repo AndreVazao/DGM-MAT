@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ class CommandExecutor:
         self.output_limit = output_limit
         self.runner = runner
         self.which = which
+        self._custom_which = which is not shutil.which
         self.platform = platform or os.name
         if allowed_roots is None:
             raw = os.getenv("DGM_COMMAND_ALLOWED_ROOTS", r"C:\ProgramasGodMode;C:\DevopGodMode")
@@ -82,63 +84,134 @@ class CommandExecutor:
             ],
         }
 
+    def _is_excluded_executable(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return True
+        for root in (Path.cwd().resolve(strict=False), *self.allowed_roots):
+            try:
+                resolved.relative_to(root)
+                return True
+            except ValueError:
+                pass
+        return not resolved.is_absolute()
+
+    @staticmethod
+    def _executable_identity(path: Path) -> dict[str, Any]:
+        resolved = path.resolve(strict=True)
+        info = resolved.stat()
+        return {"path": str(resolved), "device": int(info.st_dev), "inode": int(info.st_ino),
+                "size": int(info.st_size), "mtime_ns": int(info.st_mtime_ns),
+                "mode": int(stat.S_IMODE(info.st_mode))}
+
+    def _path_entries(self) -> list[str]:
+        raw = os.environ.get("PATH", "")
+        separator = ";" if self.platform == "nt" else os.pathsep
+        return [entry.strip().strip('"') for entry in raw.split(separator) if entry.strip()]
+
+    def _candidate_names(self, name: str) -> tuple[str, ...]:
+        if self.platform != "nt":
+            return (name,)
+        extensions = tuple(ext.strip().lower() for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+                           if ext.strip().startswith("."))
+        return (name,) if Path(name).suffix else tuple(name + ext for ext in extensions)
+
+    def _resolve_executable(self, names: tuple[str, ...]) -> dict[str, Any] | None:
+        for name in names:
+            for entry in self._path_entries():
+                directory = Path(entry).expanduser()
+                if not directory.is_absolute():
+                    continue
+                try:
+                    directory = directory.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if not directory.is_dir():
+                    continue
+                for candidate_name in self._candidate_names(name):
+                    candidate = directory / candidate_name
+                    try:
+                        resolved = candidate.resolve(strict=True)
+                        if not resolved.is_file() or self._is_excluded_executable(resolved):
+                            continue
+                        if self.platform != "nt" and not os.access(resolved, os.X_OK):
+                            continue
+                        return {"path": str(resolved), "identity": self._executable_identity(resolved),
+                                "source": "absolute_path"}
+                    except (OSError, RuntimeError):
+                        continue
+            # This injected resolver exists solely for legacy unit-test doubles.
+            # The production default never delegates resolution to shutil.which.
+            if self._custom_which:
+                hinted = self.which(name)
+                if isinstance(hinted, str) and hinted:
+                    path = Path(hinted)
+                    if path.is_absolute() and not self._is_excluded_executable(path):
+                        try:
+                            identity = self._executable_identity(path)
+                        except (OSError, RuntimeError):
+                            identity = {"path": str(path.resolve(strict=False)), "test_double": True}
+                        return {"path": identity["path"], "identity": identity, "source": "injected_test_resolver"}
+        return None
+
+    def _resolution_for(self, command_id: str, readiness: dict[str, Any] | None) -> dict[str, Any] | None:
+        names = {"system.summary": ("powershell", "pwsh"), "engines.inventory": ("powershell", "pwsh"),
+                 "ollama.status": ("ollama",), "claude.status": ("claude",)}.get(command_id)
+        if names is None:
+            return None
+        if readiness is None:
+            return self._resolve_executable(names)
+        if readiness.get("status") != "READY" or readiness.get("command_id") != command_id:
+            return None
+        resolution = readiness.get("executable_resolution")
+        if not isinstance(resolution, dict) or not isinstance(resolution.get("identity"), dict):
+            return None
+        path = resolution.get("path")
+        return resolution if isinstance(path, str) and Path(path).is_absolute() else None
+
+    def _recheck_executable(self, resolution: dict[str, Any] | None) -> bool:
+        if not isinstance(resolution, dict):
+            return False
+        raw_path, identity = resolution.get("path"), resolution.get("identity")
+        if not isinstance(raw_path, str) or not Path(raw_path).is_absolute() or not isinstance(identity, dict):
+            return False
+        path = Path(raw_path)
+        if self._is_excluded_executable(path):
+            return False
+        try:
+            return self._executable_identity(path) == identity
+        except (OSError, RuntimeError):
+            return bool(self._custom_which and identity.get("test_double")
+                        and str(path.resolve(strict=False)) == identity.get("path"))
+
     def readiness(self, command_id: str) -> dict[str, Any]:
-        """Check command and execution-root availability without running diagnostics."""
+        """Resolve one safe absolute executable and retain its identity for execution."""
         spec = next((item for item in CATALOG if item.command_id == command_id), None)
         if spec is None:
-            return {
-                "status": "WAITING_FOR_CAPABILITY",
-                "reason_code": "COMMAND_NOT_REGISTERED",
-                "reason": "The requested diagnostic is not in the approved command catalog.",
-            }
-
-        executable_names = {
-            "system.summary": ("powershell", "pwsh"),
-            "engines.inventory": ("powershell", "pwsh"),
-            "ollama.status": ("ollama",),
-            "claude.status": ("claude",),
-        }
-        candidates = executable_names.get(command_id)
+            return {"status": "WAITING_FOR_CAPABILITY", "reason_code": "COMMAND_NOT_REGISTERED",
+                    "reason": "The requested diagnostic is not in the approved command catalog."}
+        candidates = {"system.summary": ("powershell", "pwsh"), "engines.inventory": ("powershell", "pwsh"),
+                      "ollama.status": ("ollama",), "claude.status": ("claude",)}.get(command_id)
         if candidates is None:
-            return {
-                "status": "WAITING_FOR_CAPABILITY",
-                "reason_code": "COMMAND_READINESS_UNSUPPORTED",
-                "reason": f"No non-executing readiness probe is defined for {command_id}.",
-            }
-
-        executable = None
-        for name in candidates:
-            executable = self.which(name)
-            if executable:
-                break
-        if not executable:
-            display_names = {"powershell": "PowerShell", "pwsh": "pwsh"}
-            display = " or ".join(display_names.get(name, name) for name in candidates)
-            return {
-                "status": "WAITING_FOR_CAPABILITY",
-                "reason_code": "COMMAND_UNAVAILABLE",
-                "reason": f"Required executable is unavailable: {display}.",
-                "command_id": command_id,
-            }
-
+            return {"status": "WAITING_FOR_CAPABILITY", "reason_code": "COMMAND_READINESS_UNSUPPORTED",
+                    "reason": f"No non-executing readiness probe is defined for {command_id}."}
         try:
             self._safe_cwd()
         except (CommandDenied, OSError, RuntimeError) as exc:
-            return {
-                "status": "WAITING_FOR_CAPABILITY",
-                "reason_code": "ALLOWED_ROOT_UNAVAILABLE",
-                "reason": str(exc) or "No configured allowed root exists.",
-                "command_id": command_id,
-            }
+            return {"status": "WAITING_FOR_CAPABILITY", "reason_code": "ALLOWED_ROOT_UNAVAILABLE",
+                    "reason": str(exc) or "No configured allowed root exists.", "command_id": command_id}
+        resolution = self._resolve_executable(candidates)
+        if resolution is None:
+            display = " or ".join({"powershell": "PowerShell", "pwsh": "pwsh"}.get(n, n) for n in candidates)
+            return {"status": "WAITING_FOR_CAPABILITY", "reason_code": "COMMAND_UNAVAILABLE",
+                    "reason": f"Required executable is unavailable from safe absolute PATH entries: {display}.",
+                    "command_id": command_id}
+        return {"status": "READY", "command_id": command_id, "executable": Path(resolution["path"]).name,
+                "executable_path": resolution["path"], "executable_resolution": resolution,
+                "allowed_root_available": True}
 
-        return {
-            "status": "READY",
-            "command_id": command_id,
-            "executable": Path(executable).name,
-            "allowed_root_available": True,
-        }
-
-    def execute(self, command_id: str, *, target_path: str | None = None) -> dict[str, Any]:
+    def execute(self, command_id: str, *, target_path: str | None = None, readiness: dict[str, Any] | None = None) -> dict[str, Any]:
         started = time.monotonic()
         spec = next((item for item in CATALOG if item.command_id == command_id), None)
         if spec is None:
@@ -147,6 +220,9 @@ class CommandExecutor:
             raise CommandDenied("This command requires target_path.")
         if not spec.requires_target and target_path:
             raise CommandDenied("This command does not accept target_path.")
+        resolution = self._resolution_for(command_id, readiness)
+        if command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status"} and resolution is None:
+            return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: safe executable resolution missing", started)
         if command_id == "git.status":
             target = self._validate_target(target_path or "")
             argv = [self._require_executable("git"), "-C", str(target), "status", "--short", "--branch"]
@@ -156,7 +232,7 @@ class CommandExecutor:
                 "[pscustomobject]@{OS=[System.Environment]::OSVersion.VersionString; "
                 "PowerShell=$PSVersionTable.PSVersion.ToString(); "
                 "Computer=$env:COMPUTERNAME} | ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "software.inventory":
             # Read uninstall registry metadata only. Never use Win32_Product (which can
             # trigger MSI consistency checks/repairs) or return uninstall commands/paths.
@@ -176,7 +252,7 @@ class CommandExecutor:
                 "@{Name='InstallDate';Expression={$_.InstallDate}}"
                 "}; "
                 "$items | Sort-Object Name,Version -Unique | Select-Object -First 150 | ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "environment.path_diagnostics":
             # Read PATH scopes only. Preserve raw entries for operator diagnosis, but
             # never write environment variables or invoke installers/registry setters.
@@ -200,7 +276,7 @@ class CommandExecutor:
                 "}"
                 "}; "
                 "$rows | Select-Object -First 120 | ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "services.inventory":
             # Inventory only public service metadata. Do not expose service account,
             # executable path, registry path, or command-line details.
@@ -215,13 +291,13 @@ class CommandExecutor:
                 "@{Name='StartMode';Expression={$_.StartMode}},"
                 "@{Name='ProcessId';Expression={$_.ProcessId}} | "
                 "ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "process.top":
             argv = self._powershell_argv(
                 "$ErrorActionPreference='Stop'; "
                 "Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 Name,Id,CPU | "
                 "ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "engines.inventory":
             # Never return full command lines: they may contain private arguments.
             argv = self._powershell_argv(
@@ -230,14 +306,14 @@ class CommandExecutor:
                 "$_.Name -match '^(ollama|claude)(\.exe)?$' -or "
                 "($_.Name -match '^node(\.exe)?$' -and $_.CommandLine -match 'claude') "
                 "} | Select-Object Name,ProcessId | ConvertTo-Json -Compress"
-            )
+            , resolution=resolution)
         elif command_id == "ollama.status":
-            executable = self.which("ollama")
+            executable = resolution["path"] if resolution else None
             if not executable:
                 return self._result(command_id, "unavailable", 127, "", "ollama executable not found", started)
             argv = [executable, "list"]
         elif command_id == "claude.status":
-            executable = self.which("claude")
+            executable = resolution["path"] if resolution else None
             if not executable:
                 return self._result(command_id, "unavailable", 127, "", "Claude Code CLI executable not found", started)
             argv = [executable, "--version"]
@@ -245,6 +321,8 @@ class CommandExecutor:
             raise CommandDenied("Command has no execution implementation.")
 
         try:
+            if command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status"} and not self._recheck_executable(resolution):
+                return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: executable changed or became unsafe after readiness", started)
             completed = self.runner(
                 argv,
                 cwd=str(self._safe_cwd()),
@@ -294,17 +372,17 @@ class CommandExecutor:
                 return root
         raise CommandDenied("No configured allowed root exists; refusing to use an implicit working directory.")
 
-    def _powershell_argv(self, script: str) -> list[str]:
-        executable = self.which("powershell") or self.which("pwsh")
+    def _powershell_argv(self, script: str, *, resolution: dict[str, Any] | None = None) -> list[str]:
+        executable = resolution.get("path") if isinstance(resolution, dict) else None
         if not executable:
-            raise CommandDenied("PowerShell executable is unavailable.")
+            raise CommandDenied("PowerShell executable is unavailable from safe absolute PATH entries.")
         return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
 
     def _require_executable(self, name: str) -> str:
-        executable = self.which(name)
-        if not executable:
+        resolution = self._resolve_executable((name,))
+        if not resolution or not self._recheck_executable(resolution):
             raise CommandDenied(f"Required executable is unavailable: {name}.")
-        return executable
+        return resolution["path"]
 
     def _result(
         self, command_id: str, status: str, returncode: int | None,
