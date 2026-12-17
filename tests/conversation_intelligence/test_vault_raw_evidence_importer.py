@@ -93,19 +93,19 @@ def test_selected_pool_sources_are_explicit_and_unselected_pool_remains_unimport
     root = tmp_path / "vault"
     _project_source(root, "alpha", text="alpha owned source")
     selected_sha = _pool_source(root, "selected.json", text="operator selected shared source")
-    _pool_source(root, "not-selected.json", text="operator did not select this source")
+    _pool_source(root, "not-selected.json", text="unselected pool source")
     importer = VaultRawEvidenceImporter(root)
 
     inventory = importer.list_pool_sources()
     assert {item["source_sha256"] for item in inventory["items"]} == {
         selected_sha,
-        hashlib.sha256(json.dumps(_payload(text="operator did not select this source"), ensure_ascii=False).encode()).hexdigest(),
+        hashlib.sha256(json.dumps(_payload(text="unselected pool source"), ensure_ascii=False).encode()).hexdigest(),
     }
     result = importer.import_project("alpha", selected_pool_source_sha256=[selected_sha])
 
     assert result["messages_imported"] == 2
     assert importer.search(project_id="alpha", query="selected shared")["count"] == 1
-    assert importer.search(project_id="alpha", query="did not select")["count"] == 0
+    assert importer.search(project_id="alpha", query="unselected")["count"] == 0
 
 
 def test_shared_pool_selection_requires_valid_unique_sha256_values(tmp_path):
@@ -133,7 +133,7 @@ def test_already_bound_pool_source_is_reported_and_skipped_without_aborting_othe
     root = tmp_path / "vault"
     _project_source(root, "alpha", text="alpha owned source")
     _project_source(root, "beta", text="beta owned source")
-    shared_alpha = _pool_source(root, "alpha-pool.json", text="pool assigned to alpha")
+    shared_alpha = _pool_source(root, "alpha-pool.json", text="alpha-only pool evidence")
     shared_beta = _pool_source(root, "beta-pool.json", text="pool assigned to beta")
     importer = VaultRawEvidenceImporter(root)
 
@@ -150,7 +150,7 @@ def test_already_bound_pool_source_is_reported_and_skipped_without_aborting_othe
     }]
     assert importer.search(project_id="alpha", query="pool assigned")["count"] == 1
     assert importer.search(project_id="beta", query="pool assigned")["count"] == 1
-    assert importer.search(project_id="beta", query="assigned to alpha")["count"] == 0
+    assert importer.search(project_id="beta", query="alpha-only")["count"] == 0
 
 
 def test_selected_source_with_explicit_conflicting_project_assignment_is_rejected(tmp_path):
