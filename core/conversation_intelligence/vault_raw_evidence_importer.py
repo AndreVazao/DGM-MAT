@@ -346,7 +346,7 @@ class VaultRawEvidenceImporter:
             raise FileNotFoundError("Vault root is unavailable")
         candidates = self._candidate_files(project, selected)
         prepared: list[dict[str, Any]] = []
-        ignored_already_bound: list[dict[str, str]] = []
+        ignored_already_bound_by_sha: dict[str, dict[str, str]] = {}
         existing_bindings: dict[str, str] = {}
         if self.database_path.is_file():
             with self._connect(read_only=True) as db:
@@ -375,7 +375,7 @@ class VaultRawEvidenceImporter:
             digest = _sha256(raw)
             bound_project = existing_bindings.get(digest)
             if bound_project and bound_project != project:
-                ignored_already_bound.append({
+                ignored_already_bound_by_sha.setdefault(digest, {
                     "source_sha256": digest,
                     "archive_relpath": path.relative_to(self.root).as_posix(),
                     "bound_project_id": bound_project,
@@ -384,6 +384,8 @@ class VaultRawEvidenceImporter:
             parsed = self._parse_source(path, raw, project)
             if parsed is not None:
                 prepared.append(parsed)
+
+        ignored_already_bound = list(ignored_already_bound_by_sha.values())
 
         # The same immutable file may have been copied into more than one Vault
         # source folder. Collapse those copies before the transaction.
