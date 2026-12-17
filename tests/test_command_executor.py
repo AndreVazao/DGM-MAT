@@ -304,3 +304,90 @@ def test_services_inventory_returns_only_bounded_non_sensitive_metadata(tmp_path
     assert "Set-Service" not in script
     assert "Stop-Service" not in script
     assert "Start-Service" not in script
+
+
+def _make_executable(path: Path, content: str = "binary") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("name", ["pwsh", "ollama"])
+def test_cwd_and_allowed_root_planted_executable_never_beats_system_path(tmp_path, monkeypatch, name):
+    cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system-bin"
+    cwd.mkdir(); allowed.mkdir(); system.mkdir()
+    legitimate = _make_executable(system / name)
+    _make_executable(cwd / name); _make_executable(allowed / name)
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", str(system))
+    command = "ollama.status" if name == "ollama" else "system.summary"
+    executor = CommandExecutor(allowed_roots=[allowed], platform="posix")
+    ready = executor.readiness(command)
+    assert ready["status"] == "READY" and Path(ready["executable_path"]) == legitimate.resolve()
+    calls = []
+    executor.runner = lambda argv, **kwargs: (calls.append(argv) or FakeCompleted())
+    assert executor.execute(command, readiness=ready)["status"] == "passed"
+    assert calls[0][0] == str(legitimate.resolve())
+
+
+@pytest.mark.parametrize("name", ["pwsh", "ollama"])
+def test_only_planted_copies_return_command_unavailable_without_execution(tmp_path, monkeypatch, name):
+    cwd, allowed = tmp_path / "cwd", tmp_path / "allowed"
+    cwd.mkdir(); allowed.mkdir()
+    _make_executable(cwd / name); _make_executable(allowed / name)
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", f"{cwd}{os.pathsep}{allowed}")
+    calls = []
+    executor = CommandExecutor(allowed_roots=[allowed], runner=lambda *a, **k: calls.append((a, k)), platform="posix")
+    command = "ollama.status" if name == "ollama" else "system.summary"
+    ready = executor.readiness(command)
+    assert ready["status"] == "WAITING_FOR_CAPABILITY" and ready["reason_code"] == "COMMAND_UNAVAILABLE"
+    assert executor.execute(command, readiness=ready)["status"] == "unavailable"
+    assert calls == []
+
+
+@pytest.mark.parametrize("relative_entry", ["", ".", "./bin", "bin", ".."])
+def test_relative_and_empty_path_entries_are_ignored(tmp_path, monkeypatch, relative_entry):
+    cwd, allowed = tmp_path / "cwd", tmp_path / "allowed"
+    (cwd / "bin").mkdir(parents=True); allowed.mkdir()
+    _make_executable(cwd / "pwsh"); _make_executable(cwd / "bin" / "pwsh")
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", relative_entry)
+    ready = CommandExecutor(allowed_roots=[allowed], platform="posix").readiness("system.summary")
+    assert ready["status"] == "WAITING_FOR_CAPABILITY" and ready["reason_code"] == "COMMAND_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("pathext", [".EXE;.CMD;.BAT", ".CMD;.BAT", ".BAT;.EXE", ""])
+def test_windows_pathext_never_selects_planted_cwd_or_allowed_root(tmp_path, monkeypatch, pathext):
+    cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
+    cwd.mkdir(); allowed.mkdir(); system.mkdir()
+    _make_executable(cwd / "pwsh.EXE"); _make_executable(allowed / "pwsh.CMD")
+    legitimate = _make_executable(system / "pwsh.EXE")
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", f"{cwd};{allowed};{system}")
+    monkeypatch.setenv("PATHEXT", pathext)
+    ready = CommandExecutor(allowed_roots=[allowed], platform="nt").readiness("system.summary")
+    assert ready["status"] == "READY" and Path(ready["executable_path"]) == legitimate.resolve()
+
+
+def test_readiness_resolution_is_reused_and_toctou_change_blocks_execution(tmp_path, monkeypatch):
+    cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
+    cwd.mkdir(); allowed.mkdir(); system.mkdir()
+    executable = _make_executable(system / "ollama")
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", str(system))
+    executor = CommandExecutor(allowed_roots=[allowed], platform="posix")
+    ready = executor.readiness("ollama.status")
+    executable.write_text("changed binary", encoding="utf-8")
+    calls = []; executor.runner = lambda *a, **k: calls.append((a, k))
+    result = executor.execute("ollama.status", readiness=ready)
+    assert result["status"] == "unavailable" and "changed" in result["stderr"] and calls == []
+
+
+def test_system_path_binary_passes_readiness_and_execute_with_identical_absolute_path(tmp_path, monkeypatch):
+    cwd, allowed, system = tmp_path / "cwd", tmp_path / "allowed", tmp_path / "system"
+    cwd.mkdir(); allowed.mkdir(); system.mkdir()
+    executable = _make_executable(system / "pwsh")
+    monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", str(system))
+    executor = CommandExecutor(allowed_roots=[allowed], platform="posix")
+    ready = executor.readiness("system.summary")
+    calls = []; executor.runner = lambda argv, **kwargs: (calls.append(argv) or FakeCompleted())
+    result = executor.execute("system.summary", readiness=ready)
+    assert ready["status"] == "READY" and result["status"] == "passed"
+    assert ready["executable_path"] == calls[0][0] == str(executable.resolve())
