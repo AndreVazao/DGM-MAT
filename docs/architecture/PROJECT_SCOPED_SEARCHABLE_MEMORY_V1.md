@@ -52,25 +52,6 @@ Cada resultado inclui `kind`, `category`, `record_type`, `provenance` e `verifie
 
 Quando a mesma mensagem existe como raw e como classificação explícita, a versão classificada prevalece; o resultado classificado liga SHA-256, conversa e mensagem de origem, e a mensagem raw não é contada novamente. Registos antigos sem binding explícito ao projeto continuam excluídos. Um projeto diferente não recebe resultados.
 
-A ordenação é determinística: número de tokens correspondentes descendente, seguido de kind, categoria, store e identidade do registo. Cada store contribui no máximo 50 candidatos e o resultado final nunca excede 50. A resposta inclui o estado de cada store; bases ausentes, índices por inicializar e stores indisponíveis são distinguidos. Falhas de leitura nunca são omitidas silenciosamente e podem produzir `partial_store_unavailable` ou `store_unavailable`.
+A ordenação é determinística: número de tokens correspondentes descendente, seguido de kind, categoria, store e identidade do registo. As stores de conhecimento tipado e a pré-visualização raw contribuem no máximo 50 candidatos; as classificações explícitas são paginadas integralmente para resolver kinds e deduplicação. O resultado final nunca excede 50. A resposta inclui o estado de cada store; bases ausentes, índices por inicializar e stores indisponíveis são distinguidos. Falhas de leitura nunca são omitidas silenciosamente e podem produzir `partial_store_unavailable` ou `store_unavailable`.
 
 A rota é `LOCAL_CLIENT`: exige sessão autenticada local (ou scope superior que inclua `local-client`), é GET não mutante e não contacta rede, providers ou serviços externos.
-
-
-## Unified search caps, deduplication and query tokens
-
-The unified search applies the final result limit only after cross-store ranking and
-deduplication. Raw Vault classification identities are scanned independently of the
-50-result raw preview, using deterministic 500-row pages ordered by
-(source SHA-256, conversation ID, message ID). Explicit classified results are also
-paged in deterministic order for unified search; standalone classified searches
-retain their existing maximum of 50 results.
-
-If the classification index is absent, unreadable or cannot be fully resolved, the
-response reports incomplete classification resolution in
-`classification_resolution` and marks `raw_vault` unavailable. Raw rows are
-suppressed rather than presented as definitive with an understated kind. A kind
-filter is applied to the exact resolved kind before the final global result cap.
-
-Unified search rejects queries containing more than 12 unique searchable tokens
-with a validation error. It never silently truncates query tokens.
