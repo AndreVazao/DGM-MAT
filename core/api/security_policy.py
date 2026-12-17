@@ -110,6 +110,7 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("GET",), "/runtime/missions/page", SecurityScope.LOCAL_CLIENT, "Bounded, paginated durable mission summaries."),
     RouteClassification(("GET",), "/runtime/verified-facts", SecurityScope.LOCAL_CLIENT, "Bounded read-only verified-fact ledger query."),
     RouteClassification(("GET",), "/runtime/memory/search", SecurityScope.LOCAL_CLIENT, "Bounded read-only lexical search restricted to explicitly project-bound knowledge records."),
+    RouteClassification(("GET",), "/runtime/memory/unified-search", SecurityScope.LOCAL_CLIENT, "Bounded read-only unified search across project-scoped raw evidence, explicit classifications and typed knowledge stores."),
     RouteClassification(("POST",), "/runtime/memory/bind", SecurityScope.OPERATOR, "Explicit operator-authenticated project binding for one existing typed knowledge record."),
     RouteClassification(("POST",), "/runtime/conversations/vault/raw-import", SecurityScope.OPERATOR, "Imports bounded local Vault messages as raw project-scoped evidence; no classification, providers or network."),
     RouteClassification(("GET",), "/runtime/conversations/vault/raw-pool", SecurityScope.OPERATOR, "Lists bounded shared-pool source digests for explicit operator selection; no transcript bodies."),

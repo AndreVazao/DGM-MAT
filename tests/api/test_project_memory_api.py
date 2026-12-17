@@ -102,3 +102,42 @@ def test_project_memory_http_auth_and_operator_binding_are_enforced(monkeypatch,
     assert ProjectScopedMemorySearch(database, read_only=True).search(
         project_id="Project/Two", query="HTTP authenticated"
     )["count"] == 0
+
+
+def test_unified_project_memory_search_requires_authenticated_local_client(monkeypatch, tmp_path):
+    app = FastAPI()
+    app.include_router(runtime_api.router)
+    app.add_middleware(
+        LocalSessionAuthMiddleware,
+        routes=app.router.routes,
+        session_manager=session_manager,
+        additional_session_managers=(extension_session_manager,),
+    )
+    client = TestClient(app)
+    assert client.get(
+        "/runtime/memory/unified-search",
+        params={"project_id": "Project/One", "q": "scope"},
+    ).status_code == 401
+
+    extension_token, _ = extension_session_manager.create_session(
+        subject="paired-extension", scopes={"browser-capture"}
+    )
+    denied = client.get(
+        "/runtime/memory/unified-search",
+        params={"project_id": "Project/One", "q": "scope"},
+        headers={"Authorization": "Bearer " + extension_token},
+    )
+    assert denied.status_code == 403
+
+    local_token, _ = session_manager.create_session(
+        subject="memory-reader", scopes={"local-client"}
+    )
+    from core.api.security_policy import SecurityScope, classify_request_path
+    assert classify_request_path("/runtime/memory/unified-search", "GET").scope is SecurityScope.LOCAL_CLIENT
+    response = client.get(
+        "/runtime/memory/unified-search",
+        params={"project_id": "Project/One", "q": "scope"},
+        headers={"Authorization": "Bearer " + local_token},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["read_only"] is True

@@ -683,6 +683,23 @@ def search_project_memory(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
+@router.get("/memory/unified-search")
+def search_unified_project_memory(
+    project_id: str = Query(..., min_length=2, max_length=128),
+    q: str = Query(..., min_length=1, max_length=200),
+    kind: Optional[Literal["raw_source_evidence", "user_intent", "ai_proposal", "user_decision", "verified_fact"]] = None,
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """One bounded, read-only query across project-scoped raw and typed memory."""
+    from core.conversation_intelligence.unified_project_memory_search import UnifiedProjectMemorySearch
+    try:
+        return UnifiedProjectMemorySearch().search(
+            project_id=project_id, query=q, kind=kind, limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
 @router.post("/memory/bind", status_code=201)
 def bind_project_memory_record(payload: ProjectMemoryBindRequest):
     """Operator-only explicit association; no project is inferred from source metadata."""
