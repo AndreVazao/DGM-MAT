@@ -189,3 +189,19 @@ def test_unified_search_does_not_create_or_mutate_store_schema(tmp_path):
     assert ProjectScopedMemorySearch(database, read_only=True).search(
         project_id="beta", query="Unified phrase"
     )["count"] == 0
+
+
+def test_unified_matched_terms_are_words_not_characters(tmp_path):
+    search = _search(tmp_path / "vault", tmp_path / "knowledge.sqlite3")
+    result = search.search(project_id="alpha", query="Unified phrase", limit=20)
+    for item in result["items"]:
+        assert item["matched_terms"] == ["unified", "phrase"], item
+    # Raw/classified must not outrank typed knowledge through inflated
+    # per-character matched-term counts.
+    assert [len(item["matched_terms"]) for item in result["items"]] == [2] * result["count"]
+
+
+def test_unified_tokenless_query_is_rejected(tmp_path):
+    search = _search(tmp_path / "vault", tmp_path / "knowledge.sqlite3")
+    with pytest.raises(ValueError, match="searchable token"):
+        search.search(project_id="alpha", query="!!!")

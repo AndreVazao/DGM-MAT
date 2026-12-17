@@ -12,7 +12,7 @@ from core.conversation_intelligence.project_memory_search import (
 )
 from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
 
-_TOKEN = re.compile(r"[^\\W_][\\w.-]{0,63}", re.UNICODE)
+_TOKEN = re.compile(r"[^\W_][\w.-]{0,63}", re.UNICODE)
 _KINDS = {"raw_source_evidence", "user_intent", "ai_proposal", "user_decision", "verified_fact"}
 _KNOWLEDGE_KINDS = {
     "intent": "user_intent",
