@@ -309,3 +309,26 @@ def test_previously_bound_explicitly_assigned_pool_source_is_skipped_before_reas
     assert result["sources_ignored_already_bound"] == 1
     assert result["ignored_already_bound"][0]["bound_project_id"] == "beta"
     assert importer.search(project_id="alpha", query="beta-only")["count"] == 0
+
+
+def test_pool_inventory_reports_oversized_sources_instead_of_hiding_them(tmp_path):
+    root = tmp_path / "vault"
+    _pool_source(root, "small.json", text="small pool source")
+    big = root / "providers" / "chrome-imports" / "big.json"
+    big.write_bytes(b'{"schema":"dgm-mat.vault-conversation.v1","pad":"' + b"x" * 2_200_000 + b'"}')
+    inventory = VaultRawEvidenceImporter(root).list_pool_sources()
+    assert inventory["count"] == 1
+    assert inventory["sources_skipped_oversized"] == 1
+    assert inventory["skipped_oversized"][0]["archive_relpath"] == "providers/chrome-imports/big.json"
+    assert inventory["skipped_oversized"][0]["reason"] == "exceeds_2mib_per_file_limit"
+
+
+def test_unsupported_schema_source_is_reported_not_silently_zero(tmp_path):
+    root = tmp_path / "vault"
+    source = root / "projects" / "alpha" / "conversations" / "other.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"schema": "other.v1", "messages": []}), encoding="utf-8")
+    result = VaultRawEvidenceImporter(root).import_project("alpha")
+    assert result["messages_imported"] == 0
+    assert result["sources_skipped_unsupported"] == 1
+    assert result["skipped_unsupported"][0]["reason"] == "unsupported_schema"

@@ -158,11 +158,19 @@ class VaultRawEvidenceImporter:
     def list_pool_sources(self) -> dict[str, Any]:
         """List bounded shared-pool source digests for explicit operator selection."""
         sources: list[dict[str, Any]] = []
+        skipped_oversized: list[dict[str, Any]] = []
         total_bytes = 0
         for folder in self._pool_folders():
             for path in self._walk_json_files(folder):
                 size = path.stat().st_size
                 if size > _MAX_FILE_BYTES:
+                    # Never silently hide pool material from the operator:
+                    # oversized sources are not selectable, but are reported.
+                    skipped_oversized.append({
+                        "archive_relpath": path.relative_to(self.root).as_posix(),
+                        "size_bytes": size,
+                        "reason": "exceeds_2mib_per_file_limit",
+                    })
                     continue
                 total_bytes += size
                 if total_bytes > _MAX_TOTAL_BYTES:
@@ -170,6 +178,11 @@ class VaultRawEvidenceImporter:
                 with path.open("rb") as stream:
                     raw = stream.read(_MAX_FILE_BYTES + 1)
                 if len(raw) > _MAX_FILE_BYTES:
+                    skipped_oversized.append({
+                        "archive_relpath": path.relative_to(self.root).as_posix(),
+                        "size_bytes": len(raw),
+                        "reason": "exceeds_2mib_per_file_limit",
+                    })
                     continue
                 sources.append({
                     "source_sha256": _sha256(raw),
@@ -186,6 +199,10 @@ class VaultRawEvidenceImporter:
             "read_only": True,
             "count": len(unique),
             "items": sorted(unique.values(), key=lambda item: item["archive_relpath"].casefold()),
+            "sources_skipped_oversized": len(skipped_oversized),
+            "skipped_oversized": sorted(
+                skipped_oversized, key=lambda item: item["archive_relpath"].casefold()
+            ),
         }
 
     def _candidate_files(self, project_id: str, selected_pool_source_sha256: list[str]) -> list[Path]:
@@ -350,6 +367,7 @@ class VaultRawEvidenceImporter:
             raise FileNotFoundError("Vault root is unavailable")
         candidates = self._candidate_files(project, selected)
         prepared: list[dict[str, Any]] = []
+        skipped_unsupported_by_sha: dict[str, dict[str, str]] = {}
         ignored_already_bound_by_sha: dict[str, dict[str, str]] = {}
         existing_bindings: dict[str, str] = {}
         if self.database_path.is_file():
@@ -388,6 +406,13 @@ class VaultRawEvidenceImporter:
             parsed = self._parse_source(path, raw, project)
             if parsed is not None:
                 prepared.append(parsed)
+            else:
+                # Unsupported schema: report instead of a silent zero import.
+                skipped_unsupported_by_sha.setdefault(digest, {
+                    "source_sha256": digest,
+                    "archive_relpath": path.relative_to(self.root).as_posix(),
+                    "reason": "unsupported_schema",
+                })
 
         ignored_already_bound = list(ignored_already_bound_by_sha.values())
 
@@ -468,11 +493,13 @@ class VaultRawEvidenceImporter:
         return {
             "status": "completed",
             "project_id": project,
-            "sources_seen": len(prepared) + len(ignored_already_bound),
+            "sources_seen": len(prepared) + len(ignored_already_bound) + len(skipped_unsupported_by_sha),
             "sources_imported": inserted_sources,
             "sources_duplicate": duplicates,
             "sources_ignored_already_bound": len(ignored_other_project),
             "ignored_already_bound": ignored_other_project,
+            "sources_skipped_unsupported": len(skipped_unsupported_by_sha),
+            "skipped_unsupported": list(skipped_unsupported_by_sha.values()),
             "messages_imported": inserted_messages,
             "classification": "raw_source_evidence",
             "promoted_to_intent_proposal_decision": 0,
