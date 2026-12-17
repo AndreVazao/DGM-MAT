@@ -16,6 +16,8 @@ def setup_providers(monkeypatch):
     monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
     monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
     monkeypatch.setenv("DGM_OLLAMA_MODEL", "llama3.2:1b")
+    from core.storage.storage_manager import storage_manager
+    monkeypatch.setattr(storage_manager, "read_data", lambda *_args: "")
     initialize_default_providers()
 
 
