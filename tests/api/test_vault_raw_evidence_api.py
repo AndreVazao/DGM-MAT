@@ -117,3 +117,39 @@ def test_import_request_rejects_duplicate_pool_selectors():
             project_id="alpha",
             selected_pool_source_sha256=["a" * 64, "A" * 64],
         )
+
+
+def test_import_endpoint_maps_invalid_source_to_422(monkeypatch):
+    class FakeImporter:
+        def import_project(self, project_id, *, selected_pool_source_sha256):
+            raise ValueError("Vault source is not valid UTF-8 JSON")
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="alpha"),
+            _operator_request(),
+        )
+    assert getattr(error.value, "status_code", None) == 422
+
+
+def test_import_endpoint_maps_explicit_assignment_conflict_to_409(monkeypatch):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultProjectAssignmentConflict
+
+    class FakeImporter:
+        def import_project(self, project_id, *, selected_pool_source_sha256):
+            raise VaultProjectAssignmentConflict("source explicitly belongs to beta")
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.import_vault_raw_evidence(
+            conversation_archive_api.VaultRawImportRequest(project_id="alpha"),
+            _operator_request(),
+        )
+    assert getattr(error.value, "status_code", None) == 409
