@@ -113,3 +113,19 @@ def test_search_is_read_only_and_legacy_unscoped_records_are_not_included(tmp_pa
     with sqlite3.connect(importer.database_path) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(raw_source_messages)")}
     assert "project_id" in columns
+
+
+def test_identical_source_copies_in_multiple_vault_folders_are_collapsed(tmp_path):
+    root = tmp_path / "vault"
+    first = root / "providers" / "chrome-imports" / "source.json"
+    second = root / "providers" / "browser-captures" / "chatgpt" / "source.json"
+    _write_source(first, text="one immutable original")
+    second.parent.mkdir(parents=True)
+    second.write_bytes(first.read_bytes())
+    importer = VaultRawEvidenceImporter(root)
+
+    result = importer.import_project("project/one")
+
+    assert result["sources_seen"] == 1
+    assert result["sources_imported"] == 1
+    assert result["messages_imported"] == 1
