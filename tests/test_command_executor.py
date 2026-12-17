@@ -364,11 +364,19 @@ def test_windows_pathext_never_selects_planted_cwd_or_allowed_root(tmp_path, mon
     legitimate = _make_executable(system / "pwsh.EXE")
     monkeypatch.chdir(cwd); monkeypatch.setenv("PATH", f"{cwd};{allowed};{system}")
     monkeypatch.setenv("PATHEXT", pathext)
-    ready = CommandExecutor(allowed_roots=[allowed], platform="nt").readiness("system.summary")
-    assert ready["status"] == "READY" and Path(ready["executable_path"]) == legitimate.resolve()
-    calls = []; executor.runner = lambda argv, **kwargs: (calls.append(argv) or FakeCompleted())
-    result = executor.execute("system.summary", readiness=ready)
-    assert result["status"] == "passed" and calls[0][0] == str(legitimate.resolve())
+    executor = CommandExecutor(allowed_roots=[allowed], platform="nt")
+    ready = executor.readiness("system.summary")
+    if expected:
+        assert ready["status"] == "READY" and Path(ready["executable_path"]) == legitimate.resolve()
+        calls = []; executor.runner = lambda argv, **kwargs: (calls.append(argv) or FakeCompleted())
+        result = executor.execute("system.summary", readiness=ready)
+        assert result["status"] == "passed" and calls[0][0] == str(legitimate.resolve())
+    else:
+        assert ready["status"] == "WAITING_FOR_CAPABILITY"
+        assert ready["reason_code"] == "COMMAND_UNAVAILABLE"
+        calls = []; executor.runner = lambda *a, **k: calls.append((a, k))
+        assert executor.execute("system.summary", readiness=ready)["status"] == "unavailable"
+        assert calls == []
 
 
 def test_readiness_resolution_is_reused_and_toctou_change_blocks_execution(tmp_path, monkeypatch):
