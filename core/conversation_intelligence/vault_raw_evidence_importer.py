@@ -50,6 +50,14 @@ class VaultProjectAssignmentConflict(ValueError):
     """The source explicitly belongs to a different project."""
 
 
+class VaultRawClassificationNotFound(LookupError):
+    """The raw message is absent or not bound to the requested project."""
+
+
+class VaultRawClassificationConflict(ValueError):
+    """An explicit classification conflicts with existing evidence or role."""
+
+
 class VaultRawEvidenceImporter:
     """Import immutable Vault messages as source evidence, never as typed knowledge."""
 
@@ -111,6 +119,21 @@ class VaultRawEvidenceImporter:
                 );
                 CREATE INDEX IF NOT EXISTS ix_raw_source_messages_project
                     ON raw_source_messages(project_id, conversation_id, sequence);
+                CREATE TABLE IF NOT EXISTS raw_message_classifications (
+                    source_sha256 TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('user_intent','ai_proposal','user_decision')),
+                    classified_at TEXT NOT NULL,
+                    operator_subject TEXT NOT NULL,
+                    provenance_json TEXT NOT NULL,
+                    PRIMARY KEY(source_sha256, conversation_id, message_id),
+                    FOREIGN KEY(source_sha256, conversation_id, message_id)
+                        REFERENCES raw_source_messages(source_sha256, conversation_id, message_id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_raw_message_classifications_project_kind
+                    ON raw_message_classifications(project_id, kind, classified_at);
             """)
 
     @staticmethod
@@ -504,6 +527,195 @@ class VaultRawEvidenceImporter:
             "classification": "raw_source_evidence",
             "promoted_to_intent_proposal_decision": 0,
             "verified_facts_created": 0,
+            "provider_contacted": False,
+        }
+
+
+    def classify_messages(
+        self,
+        *,
+        project_id: str,
+        items: list[dict[str, str]],
+        operator_subject: str = "operator",
+    ) -> dict[str, Any]:
+        """Explicitly classify a bounded batch of immutable raw messages."""
+        project = canonical_project_id(project_id)
+        allowed_kinds = {"user_intent", "ai_proposal", "user_decision"}
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ValueError("Classification batch must contain between 1 and 100 items")
+        if not isinstance(operator_subject, str) or not operator_subject.strip() or len(operator_subject) > 200:
+            raise ValueError("Authenticated operator identity is invalid")
+
+        normalized: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Each classification item must be an object")
+            source_sha256 = item.get("source_sha256")
+            conversation_id = item.get("conversation_id")
+            message_id = item.get("message_id")
+            kind = item.get("kind")
+            if not isinstance(source_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", source_sha256):
+                raise ValueError("source_sha256 must be a SHA-256 hex digest")
+            if not isinstance(conversation_id, str) or not conversation_id.strip() or len(conversation_id) > 500:
+                raise ValueError("conversation_id is invalid")
+            if not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 500:
+                raise ValueError("message_id is invalid")
+            if kind not in allowed_kinds:
+                raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
+            key = (source_sha256.casefold(), conversation_id, message_id)
+            if key in seen:
+                raise ValueError("Duplicate raw message in classification batch")
+            seen.add(key)
+            normalized.append({
+                "source_sha256": source_sha256.casefold(),
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "kind": kind,
+            })
+
+        if not self.database_path.is_file():
+            raise VaultRawClassificationNotFound("Raw source record does not exist in this project")
+        # A single write transaction is used for preflight and insertion. Any
+        # missing row, role contradiction or conflicting existing kind aborts
+        # the entire batch before its first insert.
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prepared: list[dict[str, str]] = []
+            for item in normalized:
+                raw = db.execute(
+                    "SELECT m.project_id,m.author,m.provenance_json "
+                    "FROM raw_source_messages AS m "
+                    "JOIN raw_evidence_sources AS s ON s.source_sha256=m.source_sha256 "
+                    "WHERE m.source_sha256=? AND m.conversation_id=? AND m.message_id=?",
+                    (item["source_sha256"], item["conversation_id"], item["message_id"]),
+                ).fetchone()
+                if raw is None or raw["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Raw source message does not exist or is not bound to the requested project"
+                    )
+                role = raw["author"].strip().casefold()
+                expected_role = "assistant" if item["kind"] == "ai_proposal" else "user"
+                if role != expected_role:
+                    raise VaultRawClassificationConflict(
+                        f"Role/kind contradiction: {item['kind']} requires author role {expected_role}; no records were written"
+                    )
+                existing = db.execute(
+                    "SELECT kind FROM raw_message_classifications "
+                    "WHERE source_sha256=? AND conversation_id=? AND message_id=?",
+                    (item["source_sha256"], item["conversation_id"], item["message_id"]),
+                ).fetchone()
+                if existing and existing["kind"] != item["kind"]:
+                    raise VaultRawClassificationConflict(
+                        "Raw message already has a different explicit classification; no records were written"
+                    )
+                provenance = json.loads(raw["provenance_json"])
+                prepared.append({
+                    **item,
+                    "provenance_json": _json({
+                        "source_kind": "raw_source_evidence",
+                        "source_sha256": item["source_sha256"],
+                        "conversation_id": item["conversation_id"],
+                        "message_id": item["message_id"],
+                        "project_id": project,
+                        "raw_provenance": provenance,
+                    }),
+                    "existing": "yes" if existing else "no",
+                })
+
+            inserted = 0
+            already_classified = 0
+            for item in prepared:
+                if item["existing"] == "yes":
+                    already_classified += 1
+                    continue
+                db.execute(
+                    "INSERT INTO raw_message_classifications("
+                    "source_sha256,conversation_id,message_id,project_id,kind,"
+                    "classified_at,operator_subject,provenance_json"
+                    ") VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        item["source_sha256"], item["conversation_id"], item["message_id"],
+                        project, item["kind"], _now(), operator_subject.strip(),
+                        item["provenance_json"],
+                    ),
+                )
+                inserted += 1
+        return {
+            "status": "completed",
+            "project_id": project,
+            "requested": len(normalized),
+            "classified": inserted,
+            "already_classified_idempotent": already_classified,
+            "verified_facts_created": 0,
+            "raw_sources_modified": 0,
+            "atomic": True,
+        }
+
+    def search_classified(
+        self,
+        *,
+        project_id: str,
+        kind: str,
+        query: str = "",
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Search explicitly classified records by project, kind and provenance."""
+        project = canonical_project_id(project_id)
+        if kind not in {"user_intent", "ai_proposal", "user_decision"}:
+            raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
+        if type(query) is not str or len(query) > 200:
+            raise ValueError("query must be at most 200 characters")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be between 1 and 50")
+        if not self.database_path.is_file():
+            return {"status": "index_unavailable", "project_id": project, "kind": kind, "items": [], "count": 0}
+        tokens = list(dict.fromkeys(token.casefold() for token in _TOKEN.findall(query)))[:12]
+        clauses = ["c.project_id=?", "c.kind=?"]
+        params: list[Any] = [project, kind]
+        if tokens:
+            clauses.append("(" + " OR ".join("instr(m.search_text, ?) > 0" for _ in tokens) + ")")
+            params.extend(tokens)
+        params.append(limit)
+        with self._connect(read_only=True) as db:
+            rows = db.execute(
+                "SELECT c.project_id,c.kind,c.classified_at,c.operator_subject,"
+                "c.provenance_json,m.source_sha256,m.conversation_id,m.message_id,"
+                "m.sequence,m.provider,m.author,m.message_text,m.timestamp "
+                "FROM raw_message_classifications AS c "
+                "JOIN raw_source_messages AS m ON "
+                "m.source_sha256=c.source_sha256 AND m.conversation_id=c.conversation_id "
+                "AND m.message_id=c.message_id AND m.project_id=c.project_id "
+                "WHERE " + " AND ".join(clauses) +
+                " ORDER BY c.classified_at,c.source_sha256,m.sequence LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        items = [{
+            "record_type": "classified_raw_evidence",
+            "kind": row["kind"],
+            "verified_fact": False,
+            "project_id": row["project_id"],
+            "source_sha256": row["source_sha256"],
+            "conversation_id": row["conversation_id"],
+            "message_id": row["message_id"],
+            "sequence": row["sequence"],
+            "provider": row["provider"],
+            "author": row["author"],
+            "text": row["message_text"],
+            "timestamp": row["timestamp"],
+            "classified_at": row["classified_at"],
+            "classified_by": row["operator_subject"],
+            "provenance": json.loads(row["provenance_json"]),
+        } for row in rows]
+        return {
+            "status": "ok" if items else "no_results",
+            "project_id": project,
+            "kind": kind,
+            "query": query,
+            "count": len(items),
+            "items": items,
+            "source": "local_vault_explicit_classification",
+            "read_only": True,
             "provider_contacted": False,
         }
 

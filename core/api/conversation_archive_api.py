@@ -111,3 +111,68 @@ def search_vault_raw_evidence(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="Local Vault search store is unavailable.") from exc
+
+
+class VaultRawClassificationItem(BaseModel):
+    source_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    conversation_id: str = Field(min_length=1, max_length=500)
+    message_id: str = Field(min_length=1, max_length=500)
+    kind: str = Field(pattern=r"^(user_intent|ai_proposal|user_decision)$")
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class VaultRawClassificationRequest(BaseModel):
+    project_id: str = Field(min_length=2, max_length=128)
+    items: list[VaultRawClassificationItem] = Field(min_length=1, max_length=100)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.post("/vault/raw-classifications")
+def classify_vault_raw_evidence(payload: VaultRawClassificationRequest, request: Request):
+    """Explicitly classify raw Vault messages; never creates verified facts."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.project_memory_search import canonical_project_id
+    from core.conversation_intelligence.vault_raw_evidence_importer import (
+        VaultRawClassificationConflict,
+        VaultRawClassificationNotFound,
+        VaultRawEvidenceImporter,
+    )
+    try:
+        project = canonical_project_id(payload.project_id)
+        items = [item.model_dump() for item in payload.items]
+        return VaultRawEvidenceImporter().classify_messages(
+            project_id=project,
+            items=items,
+            operator_subject=str(request.state.dgm_principal.get("subject") or "operator"),
+        )
+    except VaultRawClassificationNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VaultRawClassificationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault classification store is unavailable.") from exc
+
+
+@router.get("/vault/classified-search")
+def search_classified_vault_evidence(
+    request: Request,
+    project_id: str = Query(..., min_length=2, max_length=128),
+    kind: str = Query(...),
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Search only explicitly classified records inside one explicit project."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().search_classified(
+            project_id=project_id, kind=kind, query=q, limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault classification search is unavailable.") from exc
