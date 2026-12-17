@@ -5,6 +5,7 @@ This v1 deliberately does not expose arbitrary shell text or administrator eleva
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -127,7 +128,7 @@ class CommandExecutor:
             return (name,)
         raw_pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
         extensions = tuple(ext.strip().lower() for ext in raw_pathext.split(";")
-                           if ext.strip().startswith("."))
+                           if re.fullmatch(r"\.[A-Za-z0-9]+", ext.strip()))
         return (name,) if Path(name).suffix else tuple(name + ext for ext in extensions)
 
     def _resolve_executable(self, names: tuple[str, ...]) -> dict[str, Any] | None:
@@ -141,20 +142,23 @@ class CommandExecutor:
                 path = Path(hinted)
                 if not path.is_absolute():
                     continue
-                resolved_hint = path.resolve(strict=False)
                 roots = (Path.cwd().resolve(strict=False), *self.allowed_roots)
+                if any(self._is_relative_to(path.absolute(), root) for root in roots):
+                    continue
+                resolved_hint = path.resolve(strict=False)
                 if any(self._is_relative_to(resolved_hint, root) for root in roots):
                     continue
                 try:
                     identity = self._executable_identity(path)
                 except (OSError, RuntimeError):
                     identity = {"path": str(resolved_hint), "test_double": True}
-                return {"path": identity["path"], "identity": identity, "source": "injected_test_resolver"}
+                return {"path": identity["path"], "candidate_path": str(path.absolute()),
+                        "identity": identity, "source": "injected_test_resolver"}
             return None
 
         for name in names:
             for entry in self._path_entries():
-                directory = Path(entry).expanduser()
+                directory = Path(os.path.expandvars(entry)).expanduser()
                 if not directory.is_absolute() or self._is_excluded_executable(directory):
                     continue
                 try:
@@ -177,7 +181,8 @@ class CommandExecutor:
                             continue
                         if self.platform != "nt" and not os.access(resolved, os.X_OK):
                             continue
-                        return {"path": str(resolved), "identity": self._executable_identity(resolved),
+                        return {"path": str(resolved), "candidate_path": str(candidate.absolute()),
+                                "identity": self._executable_identity(resolved),
                                 "source": "absolute_path"}
                     except (OSError, RuntimeError):
                         continue
@@ -200,7 +205,63 @@ class CommandExecutor:
             return None
         if readiness.get("executable_path") != path:
             return None
+        if not self._validate_persisted_resolution(names, resolution):
+            return None
         return resolution
+
+    def _validate_persisted_resolution(self, names: tuple[str, ...], resolution: dict[str, Any]) -> bool:
+        """A persisted readiness is not authority by itself.
+
+        Re-bind it to the same safe source readiness used: an operator PATH
+        entry (or the injected test resolver), the expected candidate name,
+        and a candidate that still resolves to the recorded executable.
+        """
+        candidate_raw = resolution.get("candidate_path")
+        path_raw = resolution.get("path")
+        if not isinstance(candidate_raw, str) or not isinstance(path_raw, str):
+            return False
+        candidate, path = Path(candidate_raw), Path(path_raw)
+        if not candidate.is_absolute() or not path.is_absolute():
+            return False
+        roots = (Path.cwd().resolve(strict=False), *self.allowed_roots)
+        if any(self._is_relative_to(candidate.absolute(), root) for root in roots):
+            return False
+        if any(self._is_relative_to(path.absolute(), root) for root in roots):
+            return False
+        candidate_names = {item.casefold() for name in names for item in self._candidate_names(name)}
+        if candidate.name.casefold() not in candidate_names:
+            return False
+        identity = resolution.get("identity")
+        if self.which is not shutil.which:
+            if resolution.get("source") != "injected_test_resolver":
+                return False
+            hinted = {self.which(name) for name in names}
+            if candidate_raw not in hinted and str(candidate.absolute()) not in {
+                    str(Path(item).absolute()) for item in hinted if isinstance(item, str)}:
+                return False
+            if isinstance(identity, dict) and identity.get("test_double"):
+                return str(candidate.resolve(strict=False)) == path_raw
+        elif resolution.get("source") != "absolute_path":
+            return False
+        else:
+            safe_dirs = set()
+            for entry in self._path_entries():
+                directory = Path(os.path.expandvars(entry)).expanduser()
+                if not directory.is_absolute() or self._is_excluded_executable(directory):
+                    continue
+                try:
+                    safe_dirs.add(str(directory.resolve(strict=True)))
+                except (OSError, RuntimeError):
+                    continue
+            try:
+                if str(candidate.parent.resolve(strict=True)) not in safe_dirs:
+                    return False
+            except (OSError, RuntimeError):
+                return False
+        try:
+            return str(candidate.resolve(strict=True)) == str(path.resolve(strict=True))
+        except (OSError, RuntimeError):
+            return False
 
     def _recheck_executable(self, resolution: dict[str, Any] | None) -> bool:
         if not isinstance(resolution, dict):
@@ -261,7 +322,7 @@ class CommandExecutor:
         resolution = self._resolution_for(command_id, readiness)
         powershell_commands = {"system.summary", "engines.inventory", "software.inventory",
                                "environment.path_diagnostics", "services.inventory", "process.top"}
-        if command_id in powershell_commands and resolution is None:
+        if readiness is None and command_id in powershell_commands and resolution is None:
             resolution = self._resolve_executable(("powershell", "pwsh"))
         if command_id in {"system.summary", "engines.inventory", "ollama.status", "claude.status"} and resolution is None:
             return self._result(command_id, "unavailable", 127, "", "COMMAND_UNAVAILABLE: safe executable resolution missing", started)
