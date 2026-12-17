@@ -82,3 +82,12 @@ Each imported message is indexed as raw_source_evidence with classification uncl
 The importer validates the complete bounded batch before opening its write transaction. Malformed input and size/count-limit violations abort the batch without partial writes. A selected source SHA-256 already bound to another project is skipped and reported in ignored_already_bound; it does not abort unrelated imports in the same batch. Re-importing the same source into the same project is idempotent. Search is local, lexical, read-only and requires the same explicit project identifier. No network, provider API, authenticated browser capture, paid service or credential access is used.
 
 Current limits: 100 source files per import or pool inventory, 100 explicitly selected pool digests, 2 MiB per file, 16 MiB aggregate source bytes, 5,000 messages per batch, 100,000 characters per message, 10,000,000 aggregate message characters, 200-character search query and 50 search results.
+
+
+## Classificação explícita de evidência raw (operator-only)
+
+Os registos importados permanecem `raw_source_evidence`, imutáveis e sem interpretação automática. A classificação é uma operação explícita do operador, limitada a 100 mensagens por lote, através de `POST /runtime/conversations/vault/raw-classifications`. Cada item identifica o projeto, SHA-256 da origem, conversa, mensagem e exatamente um tipo: `user_intent`, `ai_proposal` ou `user_decision`. `verified_fact` não é um tipo permitido.
+
+A classificação cria um registo derivado separado e conserva a proveniência integral do registo raw, incluindo arquivo, SHA-256, conversa e mensagem. Nunca atualiza o registo raw nem o promove a facto verificado. Repetir a mesma classificação é idempotente; uma classificação diferente para a mesma mensagem devolve conflito. O lote é prevalidado e gravado numa única transação.
+
+A regra role/kind é fail-closed: `user_intent` e `user_decision` exigem autor `user`; `ai_proposal` exige autor `assistant`. Não existe override nesta versão. Pesquisa derivada em `GET /runtime/conversations/vault/classified-search` exige projeto e tipo explícitos, e nunca devolve resultados de outro projeto. Ambas as superfícies exigem sessão autenticada com scope `operator`.

@@ -156,3 +156,63 @@ def test_import_endpoint_maps_explicit_assignment_conflict_to_409(monkeypatch):
             _operator_request(),
         )
     assert getattr(error.value, "status_code", None) == 409
+
+
+def test_classification_routes_are_operator_only():
+    assert classify_route("/runtime/conversations/vault/raw-classifications", ("POST",)).scope is SecurityScope.OPERATOR
+    assert classify_route("/runtime/conversations/vault/classified-search", ("GET",)).scope is SecurityScope.OPERATOR
+
+
+def test_classification_endpoint_requires_authenticated_operator_and_maps_conflicts(monkeypatch):
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawClassificationConflict
+
+    payload = conversation_archive_api.VaultRawClassificationRequest(project_id="alpha", items=[{
+        "source_sha256": "a" * 64, "conversation_id": "c", "message_id": "m", "kind": "user_decision",
+    }])
+    denied = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "reader-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.classify_vault_raw_evidence(payload, denied)
+    assert getattr(error.value, "status_code", None) == 403
+
+    class FakeImporter:
+        def classify_messages(self, **kwargs):
+            assert kwargs["project_id"] == "alpha"
+            assert kwargs["operator_subject"] == "operator"
+            raise VaultRawClassificationConflict("role/kind contradiction")
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.classify_vault_raw_evidence(payload, _operator_request())
+    assert getattr(error.value, "status_code", None) == 409
+
+
+def test_classified_search_endpoint_passes_project_kind_and_is_operator_only(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def search_classified(self, **kwargs):
+            captured.update(kwargs)
+            return {"status": "ok", "count": 0, "items": []}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.search_classified_vault_evidence(
+        _operator_request(), project_id="alpha", kind="user_intent", q="scope", limit=7,
+    )
+    assert captured == {
+        "project_id": "alpha", "kind": "user_intent", "query": "scope", "limit": 7,
+    }
+    assert result["count"] == 0
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.search_classified_vault_evidence(
+            SimpleNamespace(state=SimpleNamespace(dgm_principal={"session_id":"x","scopes":["local-client"]})),
+            project_id="alpha", kind="user_intent",
+        )
+    assert getattr(error.value, "status_code", None) == 403

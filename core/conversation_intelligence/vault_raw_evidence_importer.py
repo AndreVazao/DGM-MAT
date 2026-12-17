@@ -600,16 +600,11 @@ class VaultRawEvidenceImporter:
                     raise VaultRawClassificationConflict(
                         f"Role/kind contradiction: {item['kind']} requires author role {expected_role}; no records were written"
                     )
-                classification_table = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_message_classifications'"
+                existing = db.execute(
+                    "SELECT kind FROM raw_message_classifications "
+                    "WHERE source_sha256=? AND conversation_id=? AND message_id=?",
+                    (item["source_sha256"], item["conversation_id"], item["message_id"]),
                 ).fetchone()
-                existing = None
-                if classification_table:
-                    existing = db.execute(
-                        "SELECT kind FROM raw_message_classifications "
-                        "WHERE source_sha256=? AND conversation_id=? AND message_id=?",
-                        (item["source_sha256"], item["conversation_id"], item["message_id"]),
-                    ).fetchone()
                 if existing and existing["kind"] != item["kind"]:
                     raise VaultRawClassificationConflict(
                         "Raw message already has a different explicit classification; no records were written"
@@ -628,25 +623,6 @@ class VaultRawEvidenceImporter:
                     "existing": "yes" if existing else "no",
                 })
 
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS raw_message_classifications (
-                    source_sha256 TEXT NOT NULL,
-                    conversation_id TEXT NOT NULL,
-                    message_id TEXT NOT NULL,
-                    project_id TEXT NOT NULL,
-                    kind TEXT NOT NULL CHECK(kind IN ('user_intent','ai_proposal','user_decision')),
-                    classified_at TEXT NOT NULL,
-                    operator_subject TEXT NOT NULL,
-                    provenance_json TEXT NOT NULL,
-                    PRIMARY KEY(source_sha256, conversation_id, message_id),
-                    FOREIGN KEY(source_sha256, conversation_id, message_id)
-                        REFERENCES raw_source_messages(source_sha256, conversation_id, message_id)
-                )
-            """)
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS ix_raw_message_classifications_project_kind "
-                "ON raw_message_classifications(project_id, kind, classified_at)"
-            )
             inserted = 0
             already_classified = 0
             for item in prepared:
