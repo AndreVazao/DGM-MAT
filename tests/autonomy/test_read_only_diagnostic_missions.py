@@ -71,7 +71,7 @@ def test_system_summary_mission_executes_fixed_command_and_persists_result(tmp_p
 
     calls = []
 
-    def fake_execute(command_id):
+    def fake_execute(command_id, *, readiness=None):
         calls.append(command_id)
         return {
             "schema": "dgm-mat.command-result.v1",
