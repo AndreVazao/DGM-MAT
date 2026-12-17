@@ -66,7 +66,9 @@ class FakeApprovalStore:
         return True
 
 
-def setup(provider=None, approvals=None, timeout=0.05):
+# Generous default: instant fakes must not flake on a loaded CI runner;
+# the timeout test passes its own explicit short timeout.
+def setup(provider=None, approvals=None, timeout=1.0):
     registry = ProviderRegistry()
     if provider is not None:
         registry.register(provider.name, provider)

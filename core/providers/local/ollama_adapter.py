@@ -238,7 +238,11 @@ class OllamaProvider(ProviderBase):
             except OSError:
                 pass
             connection.close()
-            worker.join(1.0)
+            # Short grace only: the deadline is total, so waiting a full
+            # extra second for a worker that shutdown failed to wake would
+            # itself break the bound the caller configured. The worker is a
+            # daemon and its outcome is discarded after this raise.
+            worker.join(0.25)
             raise OllamaTimeoutError("Local Ollama request timed out")
         if "error" in outcome:
             raise outcome["error"]  # type: ignore[misc]
