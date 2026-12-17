@@ -142,6 +142,14 @@ def test_absent_local_server_is_unavailable_not_placeholder():
         "http://localhost.:11434",
         "http://sub.localhost:11434",
         "http://[::ffff:127.0.0.1]:11434",
+        "http://[::ffff:7f00:1]:11434",
+        "http://[::127.0.0.1]:11434",
+        "http://[::7f00:1]:11434",
+        "http://[::ffff:0:127.0.0.1]:11434",
+        "http://[64:ff9b::127.0.0.1]:11434",
+        "http://[64:ff9b:1::127.0.0.1]:11434",
+        "http://[2002:7f00:1::1]:11434",
+        "http://[2001::7f00:1]:11434",
     ],
 )
 def test_non_loopback_or_ambiguous_hosts_are_rejected(host):

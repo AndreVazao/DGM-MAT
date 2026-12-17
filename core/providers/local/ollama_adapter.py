@@ -111,6 +111,24 @@ class OllamaProvider(ProviderBase):
                 address = ipaddress.ip_address(hostname)
             except ValueError as exc:
                 raise ValueError("Ollama host must be an IP loopback literal or localhost") from exc
+            if isinstance(address, ipaddress.IPv6Address):
+                # Do not rely on IPv6Address.is_loopback for embedded-IPv4
+                # forms: its treatment of IPv4-mapped addresses differs
+                # between Python versions. Reject mapped, translated,
+                # compatible, NAT64, 6to4, and Teredo forms explicitly by
+                # prefix; the only accepted IPv6 loopback is ::1 itself.
+                value = int(address)
+                embeds_ipv4 = (
+                    value >> 32 == 0xFFFF  # ::ffff:a.b.c.d (mapped)
+                    or value >> 32 == 0xFFFF0000  # ::ffff:0:a.b.c.d (translated)
+                    or (value >> 32 == 0 and value > 1)  # ::a.b.c.d (compatible)
+                    or value >> 96 == 0x0064FF9B  # 64:ff9b::/96 (NAT64)
+                    or value >> 80 == 0x0064FF9B0001  # 64:ff9b:1::/48 (local NAT64)
+                    or value >> 112 == 0x2002  # 2002::/16 (6to4)
+                    or value >> 96 == 0x20010000  # 2001::/32 (Teredo)
+                )
+                if embeds_ipv4:
+                    raise ValueError("Ollama host must not use an IPv6 form embedding IPv4")
             if not address.is_loopback:
                 raise ValueError("Ollama host must resolve to loopback only")
             host = address.compressed
