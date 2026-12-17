@@ -45,7 +45,10 @@ def test_import_endpoint_passes_explicit_project_without_inference(monkeypatch):
         FakeImporter,
     )
     result = conversation_archive_api.import_vault_raw_evidence(
-        conversation_archive_api.VaultRawImportRequest(project_id="Project/One"),
+        conversation_archive_api.VaultRawImportRequest(
+            project_id="Project/One",
+            selected_pool_source_sha256=["a" * 64],
+        ),
         _operator_request(),
     )
     assert captured["project_id"] == "Project/One"
