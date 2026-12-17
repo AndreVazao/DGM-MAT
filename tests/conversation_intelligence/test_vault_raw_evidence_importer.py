@@ -129,3 +129,15 @@ def test_identical_source_copies_in_multiple_vault_folders_are_collapsed(tmp_pat
     assert result["sources_seen"] == 1
     assert result["sources_imported"] == 1
     assert result["messages_imported"] == 1
+
+
+def test_repository_style_project_id_maps_to_safe_vault_folder_without_inference(tmp_path):
+    root = tmp_path / "vault"
+    source = root / "projects" / "owner-project" / "conversations" / "source.json"
+    _write_source(source, text="explicit repository scope")
+    importer = VaultRawEvidenceImporter(root)
+
+    result = importer.import_project("Owner/Project")
+
+    assert result["project_id"] == "owner/project"
+    assert result["messages_imported"] == 1
