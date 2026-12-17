@@ -70,3 +70,15 @@ With the default Vault or an explicit `DGM_VAULT_PATH`, every live capture recei
 - Repository scanning is read-only, does not follow symlinks, ignores generated/vendor directories, and aborts without writing a partial snapshot when the entry limit is exceeded.
 - The tree is an inventory, not yet a complete static analysis. Import/export resolution, dependency graph, bug detection and project gap analysis remain subsequent work.
 - Back up the entire Vault (including SQLite WAL/checkpoint state) before migrations or moving it. Restore by setting `DGM_VAULT_PATH` to the restored directory; the catalogue is reopened from its local database.
+
+## Raw Vault evidence import and project-scoped search
+
+The operator-only local endpoints POST /runtime/conversations/vault/raw-import and GET /runtime/conversations/vault/raw-search import already archived Vault conversation messages as immutable-source evidence. Import requires an explicit project_id in the request body; no project is inferred from filenames, conversation titles, transcript text, aliases or archive metadata.
+
+Supported source envelopes are dgm-mat.vault-conversation.v1 and dgm-mat.chrome-conversation-capture.v1. Discovery is limited to the selected project's projects/<project-id>/conversations/ directory and the local providers/browser-captures/ and providers/chrome-imports folders. Source files are read only and their SHA-256, relative archive path, provider, conversation ID, message ID, sequence and author are retained with the original message text.
+
+Each imported message is indexed as raw_source_evidence with classification unclassified. The importer does not create intents, proposals, decisions or verified facts. A later explicit human classification workflow is required for promotion. Existing typed records without a project binding remain excluded from project search.
+
+The importer validates the complete bounded batch before opening its write transaction. Malformed input, size/count-limit violations or a source SHA-256 already bound to another project abort the batch without partial writes. Re-importing the same source into the same project is idempotent. Search is local, lexical, read-only and requires the same explicit project identifier. No network, provider API, authenticated browser capture, paid service or credential access is used.
+
+Current limits: 100 source files, 2 MiB per file, 16 MiB aggregate source bytes, 5,000 messages per batch, 100,000 characters per message, 10,000,000 aggregate message characters, 200-character search query and 50 search results.
