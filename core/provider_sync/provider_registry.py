@@ -100,12 +100,14 @@ def initialize_default_providers():
     Register trusted local inference explicitly; never import provider code from disk.
     FCC NVIDIA NIM is opt-in and remains unavailable until its security checks pass.
     """
-    if (
+    ollama_explicitly_enabled = (
         os.getenv("DGM_OLLAMA_ENABLED", "0").strip() == "1"
-        and os.getenv("DGM_OLLAMA_BASE_URL", "").strip()
-        and os.getenv("DGM_OLLAMA_MODEL", "").strip()
-        and provider_registry.get_provider("ollama") is None
-    ):
+        and bool(os.getenv("DGM_OLLAMA_BASE_URL", "").strip())
+        and bool(os.getenv("DGM_OLLAMA_MODEL", "").strip())
+    )
+    if not ollama_explicitly_enabled:
+        provider_registry._providers.pop("ollama", None)
+    if ollama_explicitly_enabled and provider_registry.get_provider("ollama") is None:
         from core.providers.local.ollama_adapter import OllamaProvider
         try:
             adapter = OllamaProvider()
