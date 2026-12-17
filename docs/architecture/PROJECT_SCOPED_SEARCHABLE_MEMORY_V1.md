@@ -40,3 +40,16 @@ POST /runtime/memory/bind is classified as OPERATOR and accepts exactly one exis
 ## Stale index terms after record updates
 
 The token index is a derived snapshot of the record text at the last successful explicit bind/re-bind. If a record's text changes without an explicit re-bind, search validates candidate terms against the current record text: old terms cannot return the changed record as a false match, but new terms are not discoverable until an explicit same-project re-bind refreshes the token index. Re-binding to the same project is idempotent and refreshes terms; changing the project remains forbidden. This deliberately prefers honest under-discovery over silently assigning or exposing stale content.
+
+
+## Pesquisa unificada da memória do projeto
+
+`GET /runtime/memory/unified-search` executa uma única consulta lexical local e read-only sobre os stores configurados de conhecimento tipado e a base local de evidência raw do Vault. Exige `project_id` explícito, `q` não vazio e aceita `kind` opcional: `raw_source_evidence`, `user_intent`, `ai_proposal`, `user_decision` ou `verified_fact`. O limite de resposta é 1–50, a consulta até 200 caracteres e são considerados até 12 tokens distintos.
+
+Cada resultado inclui `kind`, `category`, `record_type`, `provenance` e `verified_fact`. As categorias distinguem `raw_evidence`, `raw_classification` e `project_knowledge`; a classificação raw e o registo tipado podem partilhar o kind sem serem confundidos. Apenas um registo de tipo `verified_fact` no store tipado devolve `verified_fact=true`.
+
+Quando a mesma mensagem existe como raw e como classificação explícita, a versão classificada prevalece; o resultado classificado liga SHA-256, conversa e mensagem de origem, e a mensagem raw não é contada novamente. Registos antigos sem binding explícito ao projeto continuam excluídos. Um projeto diferente não recebe resultados.
+
+A ordenação é determinística: número de tokens correspondentes descendente, seguido de kind, categoria, store e identidade do registo. Cada store contribui no máximo 50 candidatos e o resultado final nunca excede 50. A resposta inclui o estado de cada store; bases ausentes, índices por inicializar e stores indisponíveis são distinguidos. Falhas de leitura nunca são omitidas silenciosamente e podem produzir `partial_store_unavailable` ou `store_unavailable`.
+
+A rota é `LOCAL_CLIENT`: exige sessão autenticada local (ou scope superior que inclua `local-client`), é GET não mutante e não contacta rede, providers ou serviços externos.
