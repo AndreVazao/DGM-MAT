@@ -209,6 +209,7 @@ class OllamaProvider(ProviderBase):
         if not self.config.get("configured"):
             self._installed_models = []
             self.health_metrics["status"] = "unknown"
+            self.health_metrics["last_error_code"] = "OLLAMA_NOT_CONFIGURED"
             return {
                 "provider": self.name, "status": "not_configured", "available": False,
                 "models": [], "error_code": "OLLAMA_NOT_CONFIGURED",
@@ -229,6 +230,7 @@ class OllamaProvider(ProviderBase):
             selected = self.config["model"]
             available = selected in self._installed_models
             self.health_metrics["status"] = "ok" if available else "unavailable"
+            self.health_metrics["last_error_code"] = None if available else "OLLAMA_MODEL_NOT_FOUND"
             self.health_metrics["last_check"] = now
             self.health_metrics["error_count"] = 0 if available else self.health_metrics["error_count"] + 1
             latency_ms = (time.monotonic() - started) * 1000
@@ -251,6 +253,7 @@ class OllamaProvider(ProviderBase):
                 else "OLLAMA_INVALID_CONFIGURATION" if isinstance(exc, ValueError)
                 else "OLLAMA_UNAVAILABLE"
             )
+            self.health_metrics["last_error_code"] = code
             return {
                 "provider": self.name, "status": "unavailable", "available": False, "models": [],
                 "model": self.config.get("model"), "error_code": code, "error": str(exc),
