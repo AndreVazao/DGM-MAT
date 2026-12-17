@@ -257,3 +257,51 @@ def test_provider_api_rejects_extra_message_fields(monkeypatch):
     assert store.records == {}
     assert provider.calls == 0
     api.provider_registry._providers.pop(provider.name, None)
+
+
+def test_successful_provider_execution_includes_generation_provenance(monkeypatch):
+    from core.api import provider_execution_api as api
+
+    class Result:
+        success = True
+        code = "completed"
+        request_id = "request-1"
+        provider_id = "ollama"
+        response = "local answer"
+        elapsed_ms = 12.5
+        provenance = {
+            "provider": "ollama",
+            "model": "qwen2.5:1.5b",
+            "transport": "http",
+            "scope": "loopback_only",
+        }
+
+    class Service:
+        async def execute_chat(self, **kwargs):
+            return Result()
+
+    class Store:
+        def get_approval(self, _task_id):
+            return {
+                "status": "APPROVED",
+                "payload": {
+                    "provider_request_fingerprint": "fingerprint",
+                    "provider_id": "ollama",
+                    "request_id": "request-1",
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            }
+
+        def record_execution_outcome(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(api, "_authorize", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api, "_get_approval_store", lambda: Store())
+    monkeypatch.setattr(api, "_get_provider_service", lambda: Service())
+    import asyncio
+    response = asyncio.run(api.execute_approved_provider_request(
+        api.ProviderExecutionRequest(approval_task_id="provider-test"),
+        authorization="Bearer ignored",
+    ))
+    assert response["provenance"]["provider"] == "ollama"
+    assert response["provenance"]["model"] == "qwen2.5:1.5b"

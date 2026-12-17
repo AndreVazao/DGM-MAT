@@ -100,9 +100,36 @@ def initialize_default_providers():
     Register trusted local inference explicitly; never import provider code from disk.
     FCC NVIDIA NIM is opt-in and remains unavailable until its security checks pass.
     """
-    if provider_registry.get_provider("ollama") is None:
+    ollama_explicitly_enabled = (
+        os.getenv("DGM_OLLAMA_ENABLED", "0").strip() == "1"
+        and bool(os.getenv("DGM_OLLAMA_BASE_URL", "").strip())
+        and bool(os.getenv("DGM_OLLAMA_MODEL", "").strip())
+    )
+    if not ollama_explicitly_enabled:
+        provider_registry._providers.pop("ollama", None)
+    if ollama_explicitly_enabled:
         from core.providers.local.ollama_adapter import OllamaProvider
-        provider_registry.register("ollama", OllamaProvider())
+        try:
+            adapter = OllamaProvider()
+            existing = provider_registry.get_provider("ollama")
+            if adapter.config.get("configured") is not True:
+                provider_registry._providers.pop("ollama", None)
+            elif existing is None:
+                provider_registry.register("ollama", adapter)
+            elif (
+                existing.config.get("base_url") != adapter.config.get("base_url")
+                or existing.config.get("model") != adapter.config.get("model")
+            ):
+                # Explicit configuration changed: never keep serving the
+                # stale host/model from an earlier initialization.
+                provider_registry._providers.pop("ollama", None)
+                provider_registry.register("ollama", adapter)
+        except (TypeError, ValueError) as exc:
+            provider_registry._providers.pop("ollama", None)
+            dgm_logger.warning(
+                f"ProviderRegistry: Ollama registration refused ({type(exc).__name__}); "
+                "explicit loopback host/model configuration is required."
+            )
     if os.getenv("DGM_FCC_NVIDIA_ENABLED", "0").strip() == "1":
         if provider_registry.get_provider("nvidia_nim") is None:
             from core.providers.remote.fcc_nvidia_provider import FccNvidiaProvider

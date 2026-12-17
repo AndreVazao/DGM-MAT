@@ -66,7 +66,9 @@ class FakeApprovalStore:
         return True
 
 
-def setup(provider=None, approvals=None, timeout=0.05):
+# Generous default: instant fakes must not flake on a loaded CI runner;
+# the timeout test passes its own explicit short timeout.
+def setup(provider=None, approvals=None, timeout=1.0):
     registry = ProviderRegistry()
     if provider is not None:
         registry.register(provider.name, provider)
@@ -278,3 +280,65 @@ def test_service_blocks_provider_without_atomic_free_quota_reservation():
     assert result.code == "free_quota_reservation_unavailable"
     assert provider.calls == 0
     assert rate.calls == ["provider-a"]
+
+
+def test_local_ollama_governed_result_preserves_provider_model_provenance():
+    from core.providers.local.ollama_adapter import OllamaProvider
+
+    provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="qwen2.5:1.5b",
+    )
+    provider.health_metrics["last_check"] = 1
+    provider.health_metrics["status"] = "ok"
+
+    async def fake_metadata_chat(messages, **kwargs):
+        return {
+            "response": "local answer",
+            "provenance": {
+                "provider": "ollama",
+                "model": "qwen2.5:1.5b",
+                "transport": "http",
+                "scope": "loopback_only",
+            },
+        }
+
+    provider.chat_with_metadata = fake_metadata_chat
+    service, _, _ = setup(provider)
+    result = call(service, provider_id="ollama")
+    assert result.success is True
+    assert result.response == "local answer"
+    assert result.provenance == {
+        "provider": "ollama",
+        "model": "qwen2.5:1.5b",
+        "transport": "http",
+        "scope": "loopback_only",
+    }
+
+
+def test_local_ollama_governed_result_rejects_mismatched_provenance():
+    from core.providers.local.ollama_adapter import OllamaProvider
+
+    provider = OllamaProvider(
+        base_url="http://127.0.0.1:11434",
+        model="qwen2.5:1.5b",
+    )
+    provider.health_metrics["last_check"] = 1
+    provider.health_metrics["status"] = "ok"
+
+    async def fake_metadata_chat(messages, **kwargs):
+        return {
+            "response": "local answer",
+            "provenance": {
+                "provider": "ollama",
+                "model": "some-other-model",
+                "transport": "http",
+                "scope": "loopback_only",
+            },
+        }
+
+    provider.chat_with_metadata = fake_metadata_chat
+    service, _, _ = setup(provider)
+    result = call(service, provider_id="ollama")
+    assert result.success is False
+    assert result.code == "invalid_provider_provenance"

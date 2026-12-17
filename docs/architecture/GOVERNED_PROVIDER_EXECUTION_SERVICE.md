@@ -59,3 +59,22 @@ Tokens must be supplied as Authorization: Bearer <token>. Never commit tokens or
 ## Tests
 
 tests/provider_sync/test_governed_provider_service.py, tests/provider_sync/test_durable_provider_approval_store.py, and tests/integration/test_provider_execution_api.py cover bounded execution, durable single-use approval, authentication separation, exact-envelope review, approval decision flow, replay denial, and tamper rejection.
+
+
+## Ollama local-only provider contract (2026-12-17)
+
+The canonical Ollama adapter is `core.providers.local.ollama_adapter.OllamaProvider`.
+It performs direct HTTP requests to a validated loopback IP endpoint only; it does not
+use environment proxies, follow redirects, pull/download models, or call cloud services.
+Registration is opt-in and requires all three explicit settings:
+`DGM_OLLAMA_ENABLED=1`, `DGM_OLLAMA_BASE_URL=http://127.0.0.1:11434`,
+and `DGM_OLLAMA_MODEL=<installed-model-name>`. The URL must be plain HTTP on
+localhost or an IP literal marked loopback; credentials, paths, query strings, and
+non-loopback hosts are rejected.
+
+Health probes `/api/tags` and is available only when the configured model is present.
+Generation uses `/api/chat`, bounded input/output bytes and bounded request/health
+timeouts. Missing models, unavailable servers, timeouts, invalid responses, and
+oversized responses are distinct failures; there is no success placeholder or automatic
+model pull. `generate_with_metadata` and the governed execution API return provider,
+model, transport, and loopback scope provenance.

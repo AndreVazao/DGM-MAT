@@ -10,6 +10,12 @@ from typing import Any, Dict, List, Optional
 
 from core.provider_sync.provider_request_policy import ProviderRequestPolicy
 from core.provider_sync.durable_provider_approval_store import DurableProviderApprovalStore
+from core.providers.local.ollama_adapter import (
+    OllamaModelNotFoundError,
+    OllamaResponseTooLargeError,
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,7 @@ class ProviderExecutionResult:
     provider_id: str
     response: Optional[str] = None
     elapsed_ms: Optional[float] = None
+    provenance: Optional[Dict[str, str]] = None
 
 
 class GovernedProviderService:
@@ -146,12 +153,49 @@ class GovernedProviderService:
                 if getattr(provider, "requires_governed_request_id", False) is True
                 else {}
             )
-            response = await asyncio.wait_for(
-                provider.chat(provider_messages, **chat_kwargs),
-                timeout=self._timeout_seconds,
-            )
+            metadata_chat = getattr(provider, "chat_with_metadata", None)
+            if callable(metadata_chat):
+                generated = await asyncio.wait_for(
+                    metadata_chat(provider_messages, **chat_kwargs),
+                    timeout=self._timeout_seconds,
+                )
+                if not isinstance(generated, dict) or not isinstance(generated.get("response"), str):
+                    return denied("invalid_provider_response")
+                response = generated["response"]
+                provenance = generated.get("provenance")
+                if not isinstance(provenance, dict) or provenance.get("provider") != provider_id:
+                    return denied("invalid_provider_provenance")
+                provenance = {
+                    "provider": str(provenance["provider"]),
+                    "model": str(provenance.get("model", "")),
+                    "transport": str(provenance.get("transport", "")),
+                    "scope": str(provenance.get("scope", "")),
+                }
+                if getattr(provider, "local_only", False) is True:
+                    configured_model = getattr(provider, "config", {}).get("model")
+                    if (
+                        not provenance["model"]
+                        or provenance["model"] != configured_model
+                        or provenance["transport"] != "http"
+                        or provenance["scope"] != "loopback_only"
+                    ):
+                        return denied("invalid_provider_provenance")
+            else:
+                response = await asyncio.wait_for(
+                    provider.chat(provider_messages, **chat_kwargs),
+                    timeout=self._timeout_seconds,
+                )
+                provenance = None
         except asyncio.TimeoutError:
             return denied("provider_timeout")
+        except OllamaModelNotFoundError:
+            return denied("provider_model_not_found")
+        except OllamaTimeoutError:
+            return denied("provider_timeout")
+        except OllamaResponseTooLargeError:
+            return denied("provider_response_too_large")
+        except OllamaUnavailableError:
+            return denied("provider_unavailable")
         except Exception:
             return denied("provider_execution_error")
 
@@ -167,4 +211,5 @@ class GovernedProviderService:
             provider_id=provider_id,
             response=self._redact_response(response),
             elapsed_ms=round(elapsed_ms, 3),
+            provenance=provenance,
         )

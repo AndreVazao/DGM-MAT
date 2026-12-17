@@ -88,28 +88,35 @@ class ProviderRequestPolicy:
         if available is not True:
             return deny("provider_unavailable", "provider has no currently accepted availability observation")
 
-        # External provider calls are allowed only when the adapter's trusted
-        # registration explicitly verifies free-tier billing and a known quota.
-        # Unknown pricing/quota is not interpreted as free.
+        # Local-only adapters are a distinct zero-token trust class. Only a
+        # code-owned adapter explicitly marked local_only can use this branch.
         capabilities = getattr(provider, "capabilities", None)
         config = getattr(provider, "config", None)
         health = getattr(provider, "health_metrics", None)
         if not isinstance(capabilities, dict) or not isinstance(config, dict) or not isinstance(health, dict):
             return deny("cost_or_quota_unknown", "provider cost and quota metadata are unavailable")
-        cost_profile = capabilities.get("cost_profile")
-        billing_mode = config.get("billing_mode")
-        cost_verified = config.get("cost_verified")
-        if cost_profile != "free" or billing_mode != "free_tier" or cost_verified is not True:
-            return deny("paid_or_unverified_provider_blocked", "only explicitly verified free-tier providers are allowed")
-        quota_used = health.get("quota_used")
-        quota_limit = health.get("quota_limit")
-        if (
-            isinstance(quota_used, bool) or not isinstance(quota_used, int) or quota_used < 0
-            or isinstance(quota_limit, bool) or not isinstance(quota_limit, int) or quota_limit <= 0
-        ):
-            return deny("cost_or_quota_unknown", "free-tier quota must have known non-negative usage and a positive limit")
-        if quota_used >= quota_limit:
-            return deny("free_quota_exhausted", "free-tier quota is exhausted; wait for reset or choose another verified free route")
+        local_only = (
+            getattr(provider, "local_only", False) is True
+            and capabilities.get("cost_profile") == "local_zero_token"
+            and config.get("billing_mode") == "local_only"
+            and config.get("cost_verified") is True
+            and config.get("configured") is True
+        )
+        if not local_only:
+            cost_profile = capabilities.get("cost_profile")
+            billing_mode = config.get("billing_mode")
+            cost_verified = config.get("cost_verified")
+            if cost_profile != "free" or billing_mode != "free_tier" or cost_verified is not True:
+                return deny("paid_or_unverified_provider_blocked", "only verified free-tier or trusted local-only providers are allowed")
+            quota_used = health.get("quota_used")
+            quota_limit = health.get("quota_limit")
+            if (
+                isinstance(quota_used, bool) or not isinstance(quota_used, int) or quota_used < 0
+                or isinstance(quota_limit, bool) or not isinstance(quota_limit, int) or quota_limit <= 0
+            ):
+                return deny("cost_or_quota_unknown", "free-tier quota must have known non-negative usage and a positive limit")
+            if quota_used >= quota_limit:
+                return deny("free_quota_exhausted", "free-tier quota is exhausted; wait for reset or choose another verified free route")
 
         try:
             within_limit = self._rate_control.allow_request(provider_id)
@@ -118,20 +125,21 @@ class ProviderRequestPolicy:
         if within_limit is not True:
             return deny("rate_limited", "provider request limit has been reached")
 
-        # Require an adapter-owned local quota reservation so concurrent requests
-        # cannot all pass the same stale free-tier usage observation.
-        reserve_quota = getattr(provider, "reserve_free_quota", None)
-        if not callable(reserve_quota):
-            return deny("free_quota_reservation_unavailable", "provider cannot reserve free-tier quota safely")
-        try:
-            if getattr(provider, "requires_governed_request_id", False) is True:
-                reserved = reserve_quota(request_id=request_id)
-            else:
-                reserved = reserve_quota()
-        except Exception:
-            return deny("free_quota_reservation_failed", "free-tier quota reservation failed closed")
-        if reserved is not True:
-            return deny("free_quota_exhausted", "free-tier quota could not be reserved; wait for reset")
+        # Local-only inference has no external billing quota. External free-tier
+        # providers still require an adapter-owned atomic quota reservation.
+        if not local_only:
+            reserve_quota = getattr(provider, "reserve_free_quota", None)
+            if not callable(reserve_quota):
+                return deny("free_quota_reservation_unavailable", "provider cannot reserve free-tier quota safely")
+            try:
+                if getattr(provider, "requires_governed_request_id", False) is True:
+                    reserved = reserve_quota(request_id=request_id)
+                else:
+                    reserved = reserve_quota()
+            except Exception:
+                return deny("free_quota_reservation_failed", "free-tier quota reservation failed closed")
+            if reserved is not True:
+                return deny("free_quota_exhausted", "free-tier quota could not be reserved; wait for reset")
 
         return ProviderRequestDecision(
             allowed=True,
