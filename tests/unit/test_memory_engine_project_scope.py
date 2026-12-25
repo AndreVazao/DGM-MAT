@@ -41,7 +41,7 @@ def test_store_writes_valid_json_and_searchable_raw_record(tmp_path):
     item = found["items"][0]
     assert item["kind"] == "raw_source_evidence"
     assert item["verified_fact"] is False
-    assert item["provenance"]["raw_provenance"]["domain"] == "episodic"
+    assert item["provenance"]["domain"] == "episodic"
     assert item["provenance"]["source_sha256"] == saved["source_sha256"]
 
 
@@ -60,7 +60,7 @@ def test_domain_filter_does_not_cross_memory_domains(tmp_path):
     engine.store_memory("architecture", {"text": "same query phrase"}, project_id="alpha")
     found = engine.search_memory("same query phrase", "architecture", project_id="alpha")
     assert found["count"] == 1
-    assert found["items"][0]["provenance"]["raw_provenance"]["domain"] == "architecture"
+    assert found["items"][0]["provenance"]["domain"] == "architecture"
 
 
 def test_search_preserves_existing_typed_kind_and_provenance(tmp_path, monkeypatch):
@@ -100,3 +100,25 @@ def test_invalid_json_values_are_rejected_before_writing(tmp_path):
         engine.store_memory("episodic", {"not_json": object()}, project_id="alpha")
     with pytest.raises(ValueError):
         engine.store_memory("episodic", {"not_finite": float("nan")}, project_id="alpha")
+
+
+def test_domain_filter_searches_beyond_caller_limit_window(tmp_path):
+    engine = _engine(tmp_path)
+    for index in range(5):
+        engine.store_memory("episodic", {"text": f"common phrase {index}"}, project_id="alpha")
+    engine.store_memory("architecture", {"text": "common phrase arch"}, project_id="alpha")
+    found = engine.search_memory("common phrase", "architecture", project_id="alpha", limit=2)
+    assert found["count"] == 1
+    assert found["items"][0]["provenance"]["domain"] == "architecture"
+
+
+def test_index_failure_rolls_back_json_file(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    engine = MemoryEngine(
+        storage=RuntimeStorageManager(str(tmp_path / "runtime")),
+        raw_importer=VaultRawEvidenceImporter(blocker),
+    )
+    with pytest.raises(RuntimeError):
+        engine.store_memory("episodic", {"text": "orphan check"}, project_id="alpha")
+    assert list((tmp_path / "runtime").rglob("*.json")) == []

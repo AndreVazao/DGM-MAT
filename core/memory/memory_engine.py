@@ -53,7 +53,10 @@ class MemoryEngine:
             "timestamp": timestamp,
             "content": content,
         }
-        serialized = json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        try:
+            serialized = json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        except (TypeError, ValueError) as exc:
+            raise ValueError("content must be JSON serializable") from exc
         if len(serialized) > 100_000:
             raise ValueError("serialized memory record exceeds the 100000-character searchable-record limit")
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -109,9 +112,11 @@ class MemoryEngine:
                         (project, digest, conversation_id, memory_id, 0, "memory_engine", "unknown", serialized, timestamp, self._json(provenance), serialized.casefold()),
                     )
         except ValueError:
+            path.unlink(missing_ok=True)
             raise
         except Exception as exc:
-            raise RuntimeError("memory_json_saved_but_search_index_write_failed") from exc
+            path.unlink(missing_ok=True)
+            raise RuntimeError("search_index_write_failed_memory_not_stored") from exc
 
         return {
             "status": "stored",
@@ -134,8 +139,14 @@ class MemoryEngine:
         project = canonical_project_id(project_id)
         if domain is not None and (type(domain) is not str or domain not in self.DOMAINS):
             raise ValueError("domain must be one of episodic, semantic, execution, architecture")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be an integer between 1 and 50")
+        # Domain filtering happens here, so fetch the widest bounded window
+        # first; filtering after applying the caller's limit would drop
+        # matching-domain records ranked below other domains.
+        fetch_limit = 50 if domain is not None else limit
         result = UnifiedProjectMemorySearch(raw_importer=self.raw_importer).search(
-            project_id=project, query=query, limit=limit
+            project_id=project, query=query, limit=fetch_limit
         )
         items = result["items"]
         if domain is not None:
@@ -146,7 +157,7 @@ class MemoryEngine:
                     item["provenance"].get("domain")
                     or (item["provenance"].get("raw_provenance") or {}).get("domain")
                 ) == domain
-            ]
+            ][:limit]
         result = {**result, "items": items, "count": len(items), "requested_domain": domain}
         if not items and not result.get("stores_unavailable"):
             result["status"] = "no_results"
