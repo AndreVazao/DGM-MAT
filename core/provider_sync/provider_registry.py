@@ -32,6 +32,13 @@ class ProviderRegistry:
         if existing is not None and existing is not adapter:
             raise ValueError(f"Provider '{name}' is already registered with a different adapter")
 
+        if getattr(adapter, "transport_configured", True) is not True:
+            # Keep disabled adapters out of the executable registry. Their
+            # classes remain importable for compatibility and diagnostics.
+            raise ValueError(
+                f"Provider '{name}' has no explicitly configured execution transport"
+            )
+
         self._providers[name] = adapter
         dgm_logger.info(f"ProviderRegistry: Registered provider '{name}'")
 
