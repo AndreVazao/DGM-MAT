@@ -8,13 +8,11 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from threading import Thread
 from pathlib import Path
 from typing import Sequence
 
 from core.observability.logger import dgm_logger
 from core.runtime.repository_root import resolve_repository_root
-from core.runtime.runtime_interpreters import resolve_python_executable
 
 
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -173,69 +171,6 @@ class WorktreeRuntime:
         if not isinstance(task_id, str) or not _TASK_RE.fullmatch(task_id):
             return False
         return self.remove_worktree(f"dgm-sandbox-{task_id}")
-
-    def _run_bounded(
-        self,
-        argv: list[str],
-        target: Path,
-        environment: dict[str, str],
-    ) -> subprocess.CompletedProcess[str]:
-        process = subprocess.Popen(
-            argv,
-            shell=False,
-            cwd=target,
-            env=environment,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        stdout_buffer = bytearray()
-        stderr_buffer = bytearray()
-
-        def drain(stream, buffer: bytearray) -> None:
-            while True:
-                chunk = stream.read1(8192)
-                if not chunk:
-                    return
-                remaining = self.output_limit - len(buffer)
-                if remaining > 0:
-                    buffer.extend(chunk[:remaining])
-
-        readers = [
-            Thread(target=drain, args=(process.stdout, stdout_buffer), daemon=True),
-            Thread(target=drain, args=(process.stderr, stderr_buffer), daemon=True),
-        ]
-        for reader in readers:
-            reader.start()
-        timed_out = False
-        try:
-            process.wait(timeout=self.command_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            process.kill()
-            process.wait()
-        for reader in readers:
-            reader.join(timeout=5)
-        if process.stdout is not None:
-            process.stdout.close()
-        if process.stderr is not None:
-            process.stderr.close()
-        stdout = bytes(stdout_buffer).decode("utf-8", errors="replace")
-        stderr = bytes(stderr_buffer).decode("utf-8", errors="replace")
-        if timed_out:
-            stderr = (stderr + "\n[validation command timed out]")[-self.output_limit:]
-        return subprocess.CompletedProcess(argv, 124 if timed_out else process.returncode, stdout, stderr)
-
-    @staticmethod
-    def _safe_test_target(target: Path, relative_path: str) -> bool:
-        try:
-            resolved_root = target.resolve()
-            test_root = (resolved_root / "tests").resolve()
-            test_root.relative_to(resolved_root)
-            candidate = (resolved_root / relative_path).resolve()
-            candidate.relative_to(test_root)
-            return candidate.is_file() and candidate.suffix.casefold() == ".py"
-        except (OSError, ValueError):
-            return False
 
     def execute_in_worktree(
         self,
