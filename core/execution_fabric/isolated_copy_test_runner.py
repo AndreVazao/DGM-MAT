@@ -239,10 +239,12 @@ class IsolatedCopyTestRunner:
         for protected in (Path("/home"), Path("/root"), Path("/run")):
             if protected.exists() and protected.is_dir():
                 command.extend(["--tmpfs", str(protected)])
-        if not any(self._is_relative_to(source, p) for p in (Path("/home"), Path("/root"), Path("/run"))):
+        if not any(self._is_relative_to(source, p) for p in (Path("/home"), Path("/root"), Path("/run"), Path("/tmp"))):
             command.extend(["--tmpfs", str(source)])
         command.extend([
-            "--bind", str(copy), str(copy), "--chdir", str(copy),
+            "--dir", "/tmp/dgm-isolated-copy",
+            "--bind", str(copy), "/tmp/dgm-isolated-copy",
+            "--chdir", "/tmp/dgm-isolated-copy",
             "--proc", "/proc", "--dev", "/dev", "--clearenv",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "HOME", "/tmp/dgm-test-home",
