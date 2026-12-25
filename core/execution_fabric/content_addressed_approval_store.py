@@ -1,0 +1,426 @@
+"""Durable, content-addressed, single-use approvals for future patch application.
+
+This module only creates, revokes and consumes approval records. It never reads
+or writes a repository, worktree, patch, backup, or filesystem target.
+"""
+from __future__ import annotations
+
+import hmac
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Iterator, Mapping
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_TTL_SECONDS = 900
+_SCHEMA_VERSION = 1
+
+
+class PatchApprovalError(RuntimeError):
+    """Base error for a fail-closed approval decision."""
+
+
+class PatchApprovalAuthorizationError(PatchApprovalError):
+    """The supplied authenticated principal is not an OPERATOR."""
+
+
+class PatchApprovalNotFoundError(PatchApprovalError):
+    """The requested approval does not exist."""
+
+
+class PatchApprovalStateError(PatchApprovalError):
+    """The approval is revoked, expired, consumed, or otherwise unavailable."""
+
+
+class PatchApprovalBindingMismatchError(PatchApprovalError):
+    """One or more current content/project/operator bindings differ."""
+
+
+class PatchApprovalStorageError(PatchApprovalError):
+    """The durable store could not be initialized or updated safely."""
+
+
+@dataclass(frozen=True)
+class PatchApproval:
+    approval_id: str
+    proposal_sha256: str
+    base_sha256: str
+    context_sha256: str
+    project_id: str
+    repository_identity: str
+    operator_id: str
+    created_at_utc: str
+    expires_at_utc: str
+    status: str
+
+
+def _utc_text(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("clock must return a timezone-aware datetime")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _operator_id(principal: Mapping[str, object] | None) -> str:
+    if not isinstance(principal, Mapping):
+        raise PatchApprovalAuthorizationError("Authenticated OPERATOR principal required.")
+    scopes = principal.get("scopes")
+    subject = principal.get("subject")
+    if not isinstance(scopes, (set, frozenset, list, tuple)) or "operator" not in scopes:
+        raise PatchApprovalAuthorizationError("Authenticated OPERATOR scope required.")
+    if not isinstance(subject, str) or not subject.strip() or len(subject.strip()) > 255:
+        raise PatchApprovalAuthorizationError("Authenticated operator identity is missing.")
+    return subject.strip()
+
+
+def _required_text(value: object, field: str, maximum: int) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum:
+        raise ValueError(f"{field} must be a non-empty string of at most {maximum} characters.")
+    return value.strip()
+
+
+def _sha256(value: object, field: str) -> str:
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        raise ValueError(f"{field} must be a lowercase 64-character SHA-256 digest.")
+    return value
+
+
+class ContentAddressedApprovalStore:
+    """SQLite approval ledger; all state transitions use BEGIN IMMEDIATE.
+
+    The default database is the existing DGM-MAT SQLite database. Tests and
+    isolated consumers may inject a separate path. No approval payload, diff,
+    prompt, token, credential, or secret is persisted in this ledger.
+    """
+
+    def __init__(
+        self,
+        database_path: str | Path | None = None,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if database_path is None:
+            from shared.config.settings import DB_PATH
+            database_path = DB_PATH
+        self.database_path = Path(database_path).expanduser().resolve()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(str(self.database_path), timeout=10.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        return connection
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        try:
+            connection = self._connect()
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("BEGIN IMMEDIATE")
+                names = {
+                    row["name"] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                expected = {
+                    "dgm_patch_approval_schema",
+                    "patch_approvals",
+                    "patch_approval_events",
+                }
+                present = names.intersection(expected)
+                if not present:
+                    connection.executescript(
+                        """
+                        CREATE TABLE dgm_patch_approval_schema (
+                            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                            version INTEGER NOT NULL
+                        );
+                        INSERT INTO dgm_patch_approval_schema(singleton, version)
+                            VALUES (1, 1);
+                        CREATE TABLE patch_approvals (
+                            approval_id TEXT PRIMARY KEY,
+                            proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256) = 64),
+                            base_sha256 TEXT NOT NULL CHECK(length(base_sha256) = 64),
+                            context_sha256 TEXT NOT NULL CHECK(length(context_sha256) = 64),
+                            project_id TEXT NOT NULL,
+                            repository_identity TEXT NOT NULL,
+                            operator_id TEXT NOT NULL,
+                            created_at_utc TEXT NOT NULL,
+                            expires_at_utc TEXT NOT NULL,
+                            status TEXT NOT NULL CHECK(status IN ('PENDING','REVOKED','CONSUMED','EXPIRED')),
+                            revoked_at_utc TEXT,
+                            consumed_at_utc TEXT
+                        );
+                        CREATE INDEX idx_patch_approvals_project_status
+                            ON patch_approvals(project_id, status, expires_at_utc);
+                        CREATE TABLE patch_approval_events (
+                            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            approval_id TEXT NOT NULL REFERENCES patch_approvals(approval_id),
+                            event_type TEXT NOT NULL,
+                            actor_id TEXT NOT NULL,
+                            occurred_at_utc TEXT NOT NULL,
+                            reason_code TEXT NOT NULL DEFAULT ''
+                        );
+                        CREATE INDEX idx_patch_approval_events_approval
+                            ON patch_approval_events(approval_id, event_id);
+                        """
+                    )
+                    connection.commit()
+                    return
+                if present != expected:
+                    raise PatchApprovalStorageError("Partial approval schema detected; migration refused.")
+                schema = connection.execute(
+                    "SELECT version FROM dgm_patch_approval_schema WHERE singleton = 1"
+                ).fetchone()
+                if schema is None or schema["version"] != _SCHEMA_VERSION:
+                    raise PatchApprovalStorageError("Unknown or incomplete approval schema version; migration refused.")
+                required_columns = {
+                    "patch_approvals": {
+                        "approval_id", "proposal_sha256", "base_sha256", "context_sha256",
+                        "project_id", "repository_identity", "operator_id", "created_at_utc",
+                        "expires_at_utc", "status", "revoked_at_utc", "consumed_at_utc",
+                    },
+                    "patch_approval_events": {
+                        "event_id", "approval_id", "event_type", "actor_id",
+                        "occurred_at_utc", "reason_code",
+                    },
+                }
+                for table, required in required_columns.items():
+                    actual = {
+                        row["name"] for row in connection.execute(
+                            f"PRAGMA table_info({table})"
+                        ).fetchall()
+                    }
+                    if not required.issubset(actual):
+                        raise PatchApprovalStorageError(
+                            f"Incomplete {table} schema; migration refused."
+                        )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+        except PatchApprovalError:
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PatchApprovalStorageError("Approval database unavailable; operation refused.") from exc
+
+    def _audit(
+        self, connection: sqlite3.Connection, approval_id: str, event_type: str,
+        actor_id: str, reason_code: str = "",
+    ) -> None:
+        connection.execute(
+            """INSERT INTO patch_approval_events
+               (approval_id, event_type, actor_id, occurred_at_utc, reason_code)
+               VALUES (?, ?, ?, ?, ?)""",
+            (approval_id, event_type, actor_id, _utc_text(self._clock()), reason_code),
+        )
+
+    @staticmethod
+    def _record(row: sqlite3.Row) -> PatchApproval:
+        return PatchApproval(
+            approval_id=row["approval_id"],
+            proposal_sha256=row["proposal_sha256"],
+            base_sha256=row["base_sha256"],
+            context_sha256=row["context_sha256"],
+            project_id=row["project_id"],
+            repository_identity=row["repository_identity"],
+            operator_id=row["operator_id"],
+            created_at_utc=row["created_at_utc"],
+            expires_at_utc=row["expires_at_utc"],
+            status=row["status"],
+        )
+
+    def create(
+        self,
+        *,
+        principal: Mapping[str, object] | None,
+        proposal_sha256: str,
+        base_sha256: str,
+        context_sha256: str,
+        project_id: str,
+        repository_identity: str,
+        expires_in_seconds: int = 300,
+    ) -> PatchApproval:
+        """Create an approval only from a trusted OPERATOR principal."""
+        operator = _operator_id(principal)
+        proposal = _sha256(proposal_sha256, "proposal_sha256")
+        base = _sha256(base_sha256, "base_sha256")
+        context = _sha256(context_sha256, "context_sha256")
+        project = _required_text(project_id, "project_id", 128)
+        repository = _required_text(repository_identity, "repository_identity", 255)
+        if isinstance(expires_in_seconds, bool) or not isinstance(expires_in_seconds, int):
+            raise ValueError("expires_in_seconds must be an integer.")
+        if not 1 <= expires_in_seconds <= _MAX_TTL_SECONDS:
+            raise ValueError(f"Approval expiry must be between 1 and {_MAX_TTL_SECONDS} seconds.")
+        created = _utc_text(self._clock())
+        expires = _utc_text(self._clock() + timedelta(seconds=expires_in_seconds))
+        approval_id = "patch-approval-" + uuid.uuid4().hex
+        try:
+            with self._transaction() as connection:
+                connection.execute(
+                    """INSERT INTO patch_approvals
+                       (approval_id, proposal_sha256, base_sha256, context_sha256,
+                        project_id, repository_identity, operator_id, created_at_utc,
+                        expires_at_utc, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+                    (approval_id, proposal, base, context, project, repository,
+                     operator, created, expires),
+                )
+                self._audit(connection, approval_id, "CREATED", operator)
+                row = connection.execute(
+                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+            return self._record(row)
+        except PatchApprovalError:
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PatchApprovalStorageError("Approval creation could not be persisted.") from exc
+
+    def revoke(
+        self, approval_id: str, *, principal: Mapping[str, object] | None,
+    ) -> PatchApproval:
+        """Revoke a pending approval; only its creating operator may revoke it."""
+        operator = _operator_id(principal)
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                if row is None:
+                    raise PatchApprovalNotFoundError("Approval not found.")
+                if not hmac.compare_digest(row["operator_id"], operator):
+                    self._audit(connection, approval_id, "REVOKE_REJECTED", operator, "operator_mismatch")
+                    raise PatchApprovalAuthorizationError("Only the creating operator may revoke this approval.")
+                if row["status"] != "PENDING":
+                    raise PatchApprovalStateError("Only a pending approval can be revoked.")
+                now = _utc_text(self._clock())
+                changed = connection.execute(
+                    """UPDATE patch_approvals SET status='REVOKED', revoked_at_utc=?
+                       WHERE approval_id=? AND status='PENDING'""",
+                    (now, approval_id),
+                ).rowcount
+                if changed != 1:
+                    raise PatchApprovalStateError("Approval state changed; revocation refused.")
+                self._audit(connection, approval_id, "REVOKED", operator)
+                updated = connection.execute(
+                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+            return self._record(updated)
+        except PatchApprovalError:
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PatchApprovalStorageError("Approval revocation could not be persisted.") from exc
+
+    def consume(
+        self,
+        approval_id: str,
+        *,
+        principal: Mapping[str, object] | None,
+        proposal_sha256: str,
+        base_sha256: str,
+        context_sha256: str,
+        project_id: str,
+        repository_identity: str,
+    ) -> PatchApproval:
+        """Atomically consume once, after revalidating every approved binding."""
+        operator = _operator_id(principal)
+        current = {
+            "proposal_sha256": _sha256(proposal_sha256, "proposal_sha256"),
+            "base_sha256": _sha256(base_sha256, "base_sha256"),
+            "context_sha256": _sha256(context_sha256, "context_sha256"),
+            "project_id": _required_text(project_id, "project_id", 128),
+            "repository_identity": _required_text(repository_identity, "repository_identity", 255),
+            "operator_id": operator,
+        }
+        try:
+            with self._transaction() as connection:
+                row = connection.execute(
+                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                if row is None:
+                    raise PatchApprovalNotFoundError("Approval not found.")
+                if row["status"] != "PENDING":
+                    self._audit(connection, approval_id, "CONSUME_REJECTED", operator, row["status"].lower())
+                    raise PatchApprovalStateError(
+                        f"Approval is {row['status'].lower()} and cannot be consumed."
+                    )
+                now = _utc_text(self._clock())
+                if row["expires_at_utc"] <= now:
+                    connection.execute(
+                        "UPDATE patch_approvals SET status='EXPIRED' WHERE approval_id=? AND status='PENDING'",
+                        (approval_id,),
+                    )
+                    self._audit(connection, approval_id, "CONSUME_REJECTED", operator, "expired")
+                    raise PatchApprovalStateError("Approval has expired.")
+                mismatches = [
+                    key for key, value in current.items()
+                    if not hmac.compare_digest(str(row[key]), str(value))
+                ]
+                if mismatches:
+                    self._audit(
+                        connection, approval_id, "CONSUME_REJECTED", operator,
+                        "binding_mismatch:" + ",".join(sorted(mismatches)),
+                    )
+                    raise PatchApprovalBindingMismatchError(
+                        "Approval binding mismatch: " + ", ".join(sorted(mismatches))
+                    )
+                changed = connection.execute(
+                    """UPDATE patch_approvals SET status='CONSUMED', consumed_at_utc=?
+                       WHERE approval_id=? AND status='PENDING' AND expires_at_utc>?""",
+                    (now, approval_id, now),
+                ).rowcount
+                if changed != 1:
+                    self._audit(connection, approval_id, "CONSUME_REJECTED", operator, "atomic_claim_lost")
+                    raise PatchApprovalStateError("Approval could not be atomically consumed.")
+                self._audit(connection, approval_id, "CONSUMED", operator)
+                updated = connection.execute(
+                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+            return self._record(updated)
+        except PatchApprovalError:
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PatchApprovalStorageError("Approval consumption could not be persisted.") from exc
+
+    def list_audit(self, approval_id: str, *, principal: Mapping[str, object] | None) -> list[dict[str, str]]:
+        """Return content-minimized audit metadata to the creating operator only."""
+        operator = _operator_id(principal)
+        try:
+            with self._transaction() as connection:
+                owner = connection.execute(
+                    "SELECT operator_id FROM patch_approvals WHERE approval_id=?", (approval_id,)
+                ).fetchone()
+                if owner is None:
+                    raise PatchApprovalNotFoundError("Approval not found.")
+                if not hmac.compare_digest(owner["operator_id"], operator):
+                    raise PatchApprovalAuthorizationError("Approval audit is operator-private.")
+                rows = connection.execute(
+                    """SELECT event_type, actor_id, occurred_at_utc, reason_code
+                       FROM patch_approval_events WHERE approval_id=? ORDER BY event_id""",
+                    (approval_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except PatchApprovalError:
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PatchApprovalStorageError("Approval audit could not be read.") from exc
