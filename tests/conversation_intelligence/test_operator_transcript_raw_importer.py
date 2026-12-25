@@ -205,3 +205,29 @@ def test_provider_allowlist_and_file_size_limits_fail_before_writes(tmp_path, mo
             operator_subject="operator",
         )
     assert not vault.database_path.exists()
+
+
+def test_message_count_and_character_limits_fail_before_database_writes(tmp_path, monkeypatch):
+    from core.conversation_intelligence import operator_transcript_raw_importer as module
+
+    importer, vault, source = _setup(tmp_path, monkeypatch, "bounded.json")
+    source.write_text(json.dumps({
+        "messages": [{"text": "one"}, {"text": "two"}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(module, "_MAX_MESSAGES", 1)
+    with pytest.raises(ValueError, match="5000-message"):
+        importer.import_file(
+            source_path=str(source), project_id="alpha", provider="other",
+            operator_subject="operator",
+        )
+    assert not vault.database_path.exists()
+
+    monkeypatch.setattr(module, "_MAX_MESSAGES", 5000)
+    monkeypatch.setattr(module, "_MAX_MESSAGE_CHARS", 3)
+    source.write_text(json.dumps({"messages": [{"text": "four"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="100,000-character"):
+        importer.import_file(
+            source_path=str(source), project_id="alpha", provider="other",
+            operator_subject="operator",
+        )
+    assert not vault.database_path.exists()
