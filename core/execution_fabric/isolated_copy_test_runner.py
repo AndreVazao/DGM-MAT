@@ -105,6 +105,21 @@ def _safe_test_path(value: object) -> str:
     return value
 
 
+def _resolve_no_symlink_components(value: str | Path) -> Path:
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    cursor = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise IsolatedCopyRunnerError("path_component_symlink")
+    try:
+        return raw.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise IsolatedCopyRunnerError("path_resolution_failed") from None
+
+
 def _regular_file(root: Path, relative: str) -> Path:
     candidate = root
     for part in PurePosixPath(relative).parts:
@@ -116,8 +131,11 @@ def _regular_file(root: Path, relative: str) -> Path:
         resolved.relative_to(root)
     except (OSError, RuntimeError, ValueError):
         raise IsolatedCopyRunnerError("copy_path_escape_or_missing") from None
-    if not stat.S_ISREG(resolved.stat().st_mode):
+    info = resolved.stat()
+    if not stat.S_ISREG(info.st_mode):
         raise IsolatedCopyRunnerError("copy_path_not_regular")
+    if info.st_nlink != 1:
+        raise IsolatedCopyRunnerError("copy_file_hardlink_denied")
     return resolved
 
 
@@ -137,10 +155,10 @@ class IsolatedCopyTestRunner:
         expected_source_root: str | Path,
         expected_destination: str | Path,
     ):
-        evidence = Path(evidence_directory).expanduser()
-        if evidence.is_symlink() or not evidence.is_dir():
+        evidence_raw = Path(evidence_directory).expanduser()
+        if evidence_raw.is_symlink() or not evidence_raw.is_dir():
             raise IsolatedCopyRunnerError("evidence_directory_invalid")
-        evidence = evidence.resolve(strict=True)
+        evidence = _resolve_no_symlink_components(evidence_raw)
         manifest_path = evidence / "manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise IsolatedCopyRunnerError("applied_manifest_missing")
@@ -163,15 +181,22 @@ class IsolatedCopyTestRunner:
         if not isinstance(hashes, dict) or not hashes or not isinstance(source_value, str) or not isinstance(copy_value, str):
             raise IsolatedCopyRunnerError("applied_manifest_incomplete")
         source_raw, copy_raw = Path(source_value), Path(copy_value)
-        if source_raw.is_symlink() or copy_raw.is_symlink():
-            raise IsolatedCopyRunnerError("copy_or_original_symlink")
-        source, copy = source_raw.resolve(strict=True), copy_raw.resolve(strict=True)
-        trusted_source = Path(expected_source_root).expanduser().resolve(strict=True)
-        trusted_copy = Path(expected_destination).expanduser().resolve(strict=True)
+        source = _resolve_no_symlink_components(source_raw)
+        copy = _resolve_no_symlink_components(copy_raw)
+        trusted_source = _resolve_no_symlink_components(expected_source_root)
+        trusted_copy = _resolve_no_symlink_components(expected_destination)
         if source != trusted_source or copy != trusted_copy:
             raise IsolatedCopyRunnerError("manifest_path_not_bound_to_apply_result")
         if not source.is_dir() or not copy.is_dir() or source == copy:
             raise IsolatedCopyRunnerError("copy_or_original_invalid")
+        identity = manifest.get("destination_identity")
+        copy_stat = copy.stat()
+        if (
+            not isinstance(identity, dict)
+            or identity.get("device") != copy_stat.st_dev
+            or identity.get("inode") != copy_stat.st_ino
+        ):
+            raise IsolatedCopyRunnerError("copy_directory_identity_mismatch")
         try:
             evidence.relative_to(source)
             raise IsolatedCopyRunnerError("evidence_inside_original_checkout")
