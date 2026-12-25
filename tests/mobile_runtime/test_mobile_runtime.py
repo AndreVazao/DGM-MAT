@@ -334,37 +334,22 @@ def test_unknown_status_request_does_not_claim_a_diagnostic_was_run(tmp_path: Pa
     assert "Não foi executado nenhum comando" in response["message"]
 
 
-def test_governed_chat_uses_only_explicitly_enabled_free_provider(tmp_path, monkeypatch):
+def test_governed_chat_refuses_cloud_free_provider_as_fallback(tmp_path, monkeypatch):
     from core.providers.base.provider_base import ProviderBase
     from core.provider_sync.provider_registry import ProviderRegistry
 
     class FakeFreeProvider(ProviderBase):
-        requires_governed_request_id = True
-
         def __init__(self):
             super().__init__("nvidia_nim")
             self.transport_configured = True
             self.config.update({"billing_mode": "free_tier", "cost_verified": True})
             self.capabilities["cost_profile"] = "free"
-            self.health_metrics.update({
-                "status": "unknown", "last_check": 0, "quota_used": 0, "quota_limit": 5,
-            })
-            self.calls = []
-            self.health_calls = 0
-
-        def check_health(self):
-            self.health_calls += 1
             self.health_metrics.update({"status": "ok", "last_check": 1})
-            return {"available": True}
-
-        def reserve_free_quota(self, request_id):
-            self.health_metrics["quota_used"] += 1
-            self.calls.append({"reserved": request_id})
-            return True
+            self.calls = 0
 
         async def chat(self, messages, **kwargs):
-            self.calls.append({"messages": messages, "kwargs": kwargs})
-            return "Resposta governada em Portugu?s."
+            self.calls += 1
+            return "must never be used as fallback"
 
     registry = ProviderRegistry()
     provider = FakeFreeProvider()
@@ -376,19 +361,14 @@ def test_governed_chat_uses_only_explicitly_enabled_free_provider(tmp_path, monk
     monkeypatch.setenv("DGM_MOBILE_LOCAL_LLM", "off")
 
     service = MobileConversationService(ConversationStore(tmp_path / "conversations.json"))
-    thread = service.create_thread("Conversa governada")
-    response = service.append_user_message(thread["id"], "Ol?, ajuda-me a organizar este projeto.")
+    status = service.governed_chat_status()
+    thread = service.create_thread("Cloud fallback bloqueado")
+    response = service.append_user_message(thread["id"], "Olá, ajuda-me a organizar este projeto.")
 
-    assert response["message"] == "Resposta governada em Portugu?s."
-    assert provider.health_calls == 1
-    assert len(provider.calls) == 2
-    chat_call = provider.calls[1]
-    assert chat_call["kwargs"].get("request_id", "").startswith("mobile-" + thread["id"])
-    assert chat_call["messages"][0]["role"] == "system"
-    assert chat_call["messages"][-1] == {
-        "role": "user",
-        "content": "Ol?, ajuda-me a organizar este projeto.",
-    }
+    assert status["available"] is False
+    assert status["reason"] == "fallback_policy_free_local_only"
+    assert provider.calls == 0
+    assert "must never be used" not in response["message"]
 
 
 def test_governed_chat_never_sends_secret_like_conversation_content(tmp_path, monkeypatch):
