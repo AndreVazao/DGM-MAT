@@ -1,0 +1,38 @@
+# Execução pytest em cópia isolada — contrato de segurança
+
+## Âmbito
+
+IsolatedCopyTestRunner é o único caminho novo de execução para uma cópia criada e confirmada como APPLIED por TransactionalIsolatedPatchApplier. Não executa numa Git worktree nem no checkout original.
+
+## Comando fechado
+
+- O chamador fornece apenas caminhos de ficheiros de teste; nunca comando, shell, executável, opção pytest, plugin ou ambiente.
+- Cada caminho tem de ser canónico, começar em tests/, terminar em .py e constar do mapa final_sha256 do manifesto APPLIED.
+- Antes de executar, o runner confirma o proposal_sha256, a localização da cópia, a separação face ao original, o conjunto exato de ficheiros e todos os hashes.
+- O argv pytest é construído internamente, sem shell. Usa configuração vazia, cache desativada e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1.
+- O ambiente herdado é limpo. Só são definidos PATH, HOME/TMP temporários e variáveis Python/pytest de segurança. Credenciais, proxies, PYTHONPATH, PYTEST_ADDOPTS e variáveis de plugins externos não são herdados.
+- O filesystem do host é montado read-only; HOME, ROOT, RUN e o checkout original são mascarados; apenas a cópia aplicada é montada read-write e /tmp é temporário.
+
+## Isolamento imposto pelo SO
+
+No Linux, a execução exige bubblewrap com namespaces de rede, PID e mount. Um bootstrap confiável confirma que o inode do namespace de rede difere do host, que não existem interfaces além de loopback e que não existe rota default externa. Só depois aplica limites CPU, tamanho de ficheiros, descritores, processos e core dumps e faz exec do pytest fixo. O namespace PID, die-with-parent e terminação do grupo limitam descendentes.
+
+Se bubblewrap não existir, a criação de namespaces for recusada ou qualquer prova falhar, nenhum teste do projeto é iniciado. O resultado é network_isolation_unavailable.
+
+Windows e outros sistemas operativos recusam execução com network_isolation_unavailable. Não foi instalada nem alegada uma política Windows Filtering Platform/AppContainer. Um backend Windows equivalente terá de ser implementado e validado de forma independente antes de permitir execução.
+
+## Evidência
+
+test-run-result.json é gravado junto do manifesto do applier e liga:
+- SHA-256 da proposta;
+- SHA-256 canónico da cópia antes da execução e depois da execução;
+- paths exatos de teste;
+- exit code / timeout;
+- stdout e stderr limitados e com redação de padrões de segredo;
+- indicador de truncagem, duração e resultado da prova de isolamento.
+
+O runner não aplica patches, não escreve no checkout original e não faz Git commit, push ou merge.
+
+## Validação
+
+Os testes em tests/execution_fabric/test_isolated_copy_test_runner.py foram escritos, mas não executados nesta tarefa. Nenhum teste do projeto DGM-MAT foi executado nesta tarefa. A Muse deve validar pass/fail/timeout, saída limitada, processo descendente, tentativas socket/DNS e recusas por path escape na cópia isolada.
