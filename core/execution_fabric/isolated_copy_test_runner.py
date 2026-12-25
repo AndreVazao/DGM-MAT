@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -290,10 +291,42 @@ class IsolatedCopyTestRunner:
             return None
         return str(path)
 
-    def _sandbox_prefix(self, bwrap: str, copy: Path, source: Path, parent_inode: int) -> list[str]:
+    def _create_mountpoint(self, evidence: Path, copy: Path, source: Path) -> Path:
+        base = Path("/var/tmp")
+        if base.is_symlink() or not base.is_dir() or not os.access(base, os.W_OK):
+            raise IsolatedCopyRunnerError("network_isolation_unavailable")
+        try:
+            mountpoint = Path(tempfile.mkdtemp(prefix="dgm-isolated-copy-", dir=str(base)))
+            mountpoint = _resolve_no_symlink_components(mountpoint)
+        except (OSError, IsolatedCopyRunnerError):
+            raise IsolatedCopyRunnerError("network_isolation_unavailable") from None
+        if any(
+            self._is_relative_to(mountpoint, root) or self._is_relative_to(root, mountpoint)
+            for root in (evidence, copy, source)
+        ):
+            try:
+                mountpoint.rmdir()
+            except OSError:
+                pass
+            raise IsolatedCopyRunnerError("network_isolation_unavailable")
+        return mountpoint
+
+    def _sandbox_prefix(
+        self,
+        bwrap: str,
+        copy: Path,
+        source: Path,
+        mountpoint: Path,
+        parent_inode: int,
+    ) -> list[str]:
+        # Bind the host copy before masking /tmp or HOME: the source path may
+        # itself live below one of those directories.
         command = [
             bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
-            "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+            "--ro-bind", "/", "/",
+            "--bind", str(copy), str(mountpoint),
+            "--chdir", str(mountpoint),
+            "--tmpfs", "/tmp",
         ]
         protected_paths = (
             Path("/home"), Path("/root"), Path("/run"), Path("/etc/ssh"),
@@ -310,9 +343,6 @@ class IsolatedCopyTestRunner:
         if not any(self._is_relative_to(source, p) for p in (*mounted_roots, Path("/tmp"))):
             command.extend(["--tmpfs", str(source)])
         command.extend([
-            "--dir", "/tmp/dgm-isolated-copy",
-            "--bind", str(copy), "/tmp/dgm-isolated-copy",
-            "--chdir", "/tmp/dgm-isolated-copy",
             "--proc", "/proc", "--dev", "/dev", "--clearenv",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "HOME", "/tmp/dgm-test-home",
@@ -441,6 +471,7 @@ class IsolatedCopyTestRunner:
         """Run only against hashes supplied from the in-memory apply result."""
         started = time.monotonic()
         evidence = None
+        mountpoint = None
         proposal_sha = copy_sha = ""
         selected: tuple[str, ...] = ()
         try:
@@ -454,7 +485,8 @@ class IsolatedCopyTestRunner:
             if not bwrap:
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             parent_inode = os.stat("/proc/self/ns/net").st_ino
-            prefix = self._sandbox_prefix(bwrap, copy, source, parent_inode)
+            mountpoint = self._create_mountpoint(evidence, copy, source)
+            prefix = self._sandbox_prefix(bwrap, copy, source, mountpoint, parent_inode)
             if not self._probe_network(prefix):
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             pytest_args = ["-m", "pytest", "-q", "-c", "/dev/null", "-p", "no:cacheprovider", "--disable-warnings", *selected]
@@ -479,6 +511,18 @@ class IsolatedCopyTestRunner:
                 "runner_error", proposal_sha, copy_sha, None, selected, None, "", "", False,
                 int((time.monotonic() - started) * 1000), "not_proven", None, "runner_validation_or_io_error",
             )
+        if mountpoint is not None:
+            try:
+                mountpoint.rmdir()
+            except OSError:
+                if result.error_code is None:
+                    result = IsolatedTestRunResult(
+                        result.status, result.proposal_sha256, result.copy_sha256,
+                        result.post_run_copy_sha256, result.test_paths, result.exit_code,
+                        result.stdout, result.stderr, result.output_truncated,
+                        result.duration_ms, result.network_isolation, None,
+                        "mountpoint_cleanup_failed",
+                    )
         if evidence is not None:
             try:
                 path = str(evidence / "test-run-result.json")
