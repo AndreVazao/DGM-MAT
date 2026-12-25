@@ -10,6 +10,7 @@ class ProviderOrchestrator:
     def __init__(self):
         self.consensus = ConsensusEngine()
         self.ranker = ProviderRanker()
+        self.last_execution_provenance = None
 
     async def chat_with_fallback(self, messages: List[Dict[str, str]], preferred_provider: Optional[str] = None, **kwargs) -> str:
         """Use only a verified, explicitly configured local zero-token transport.
@@ -36,12 +37,28 @@ class ProviderOrchestrator:
             if health.get("available") is not True:
                 reason = health.get("reason") or health.get("error_code") or "provider_unavailable"
                 raise ProviderUnavailableError(str(reason))
+        metadata_chat = getattr(provider, "chat_with_metadata", None)
+        if not callable(metadata_chat):
+            raise ProviderUnavailableError("provider_provenance_unavailable")
         try:
-            response = await provider.chat(messages, **kwargs)
+            generated = await metadata_chat(messages, **kwargs)
         except Exception as exc:
             raise ProviderUnavailableError("ollama_execution_failed") from exc
+        if not isinstance(generated, dict):
+            raise ProviderUnavailableError("invalid_provider_response")
+        response = generated.get("response")
+        provenance = generated.get("provenance")
         if not isinstance(response, str) or not response.strip():
             raise ProviderUnavailableError("invalid_provider_response")
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("provider") != "ollama"
+            or provenance.get("model") != provider.config.get("model")
+            or provenance.get("transport") != "http"
+            or provenance.get("scope") != "loopback_only"
+        ):
+            raise ProviderUnavailableError("invalid_provider_provenance")
+        self.last_execution_provenance = dict(provenance)
         return response
 
     async def orchestrate_reasoning(self, query: str) -> str:
