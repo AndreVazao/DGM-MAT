@@ -1,6 +1,6 @@
 """Operator-selected ChatGPT export ingestion as project-scoped raw evidence."""
 from __future__ import annotations
-import hashlib, json, os, re, sqlite3, stat, tempfile, zipfile
+import hashlib, json, math, os, re, sqlite3, stat, tempfile, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -160,6 +160,18 @@ def _stage_zip_conversations(zip_path: Path, destination: Path) -> None:
         raise ValueError("Selected ZIP is malformed or corrupt") from exc
 
 
+def _mapping_timestamp_key(message: dict[str, Any]) -> float:
+    """Return a sortable numeric timestamp; missing or invalid values sort last."""
+    value = message.get("create_time", message.get("timestamp"))
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return math.inf
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.inf
+    return numeric if math.isfinite(numeric) else math.inf
+
+
 def _conversation_messages(conversation: dict[str, Any], source_sha: str, project: str,
                            conversation_position: int, imported_at: str) -> tuple[str, list[dict[str, Any]]]:
     conversation_id = conversation.get("id") or conversation.get("conversation_id")
@@ -181,6 +193,7 @@ def _conversation_messages(conversation: dict[str, Any], source_sha: str, projec
             if not isinstance(message_id, str) or not message_id.strip() or len(message_id) > 500:
                 raise ValueError("ChatGPT message ID is missing or invalid")
             raw_messages.append((message_id.strip(), message))
+        raw_messages.sort(key=lambda item: (_mapping_timestamp_key(item[1]), item[0]))
     elif isinstance(conversation.get("messages"), list):
         for message in conversation["messages"]:
             if not isinstance(message, dict):

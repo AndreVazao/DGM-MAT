@@ -27,6 +27,59 @@ def _importer(tmp_path, monkeypatch, source_root):
     return ChatGPTExportRawEvidenceImporter(raw_importer=raw), raw
 
 
+def test_mapping_messages_are_chronological_and_keep_all_branch_messages(tmp_path, monkeypatch):
+    root = tmp_path / "selected"
+    root.mkdir()
+    path = root / "conversations.json"
+    payload = [{
+        "id": "branched-conversation",
+        "mapping": {
+            # Deliberately shuffled insertion order: newest assistant first.
+            "node-assistant": {"id": "node-assistant", "parent": "node-edited", "children": [],
+                "message": {"id": "msg-assistant", "author": {"role": "assistant"},
+                    "create_time": 300, "content": {"parts": ["assistant"]}}},
+            # Two independent user branches share a timestamp; message_id breaks the tie.
+            "node-edited": {"id": "node-edited", "parent": "node-assistant", "children": ["node-branch"],
+                "message": {"id": "msg-user-edited", "author": {"role": "user"},
+                    "create_time": "200", "content": {"parts": ["edited branch"]}}},
+            "node-original": {"id": "node-original", "parent": "node-assistant", "children": [],
+                "message": {"id": "msg-user-original", "author": {"role": "user"},
+                    "create_time": 100, "content": {"parts": ["original branch"]}}},
+            "node-branch": {"id": "node-branch", "parent": "node-edited", "children": [],
+                "message": {"id": "msg-branch-a", "author": {"role": "user"},
+                    "create_time": 200, "content": {"parts": ["alternate branch"]}}},
+            # Invalid and absent timestamps both sort last, then by message ID.
+            "node-system": {"id": "node-system", "parent": None, "children": [],
+                "message": {"id": "msg-system", "author": {"role": "system"},
+                    "create_time": "not-a-timestamp", "content": {"parts": ["system"]}}},
+            "node-untimed": {"id": "node-untimed", "parent": None, "children": [],
+                "message": {"id": "msg-untimed", "author": {"role": "user"},
+                    "content": {"parts": ["untimed"]}}},
+        },
+    }]
+    original = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(original)
+    importer, raw = _importer(tmp_path, monkeypatch, root)
+
+    result = importer.import_file(
+        source_path=str(path), project_id="project-branches", operator_subject="operator"
+    )
+
+    with raw._connect(read_only=True) as db:
+        rows = db.execute(
+            "SELECT message_id, sequence, timestamp FROM raw_source_messages ORDER BY sequence"
+        ).fetchall()
+    assert result["messages_imported"] == 6
+    assert [row["message_id"] for row in rows] == [
+        "msg-user-original", "msg-branch-a", "msg-user-edited",
+        "msg-assistant", "msg-system", "msg-untimed",
+    ]
+    assert [row["sequence"] for row in rows] == list(range(6))
+    assert [row["timestamp"] for row in rows] == [
+        "100", "200", "200", "300", "not-a-timestamp", None,
+    ]
+
+
 def test_json_export_is_preserved_as_raw_and_visible_only_in_own_unified_search(tmp_path, monkeypatch):
     root = tmp_path / "selected"
     path, original = _write_json(root)
