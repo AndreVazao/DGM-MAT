@@ -218,6 +218,8 @@ def test_http_apply_and_test_pass_flow_is_durable_and_original_untouched(owner_a
             )
     monkeypatch.setattr(patch_owner_api, "TransactionalIsolatedPatchApplier", FakeApplier)
     monkeypatch.setattr(patch_owner_api, "IsolatedCopyTestRunner", FakeRunner)
+    monkeypatch.setattr(patch_owner_api, "_read_execution_json", lambda path: {"status": "APPLIED"})
+    monkeypatch.setattr(patch_owner_api, "_verify_applied_manifest", lambda row, project, execution, manifest: {"after_sha256": json.loads(execution["apply_result_json"])["after_sha256"]})
     apply = client.post("/operator/patch-proposals/" + data["proposal_id"] + "/apply", headers=owner)
     assert apply.status_code == 200, apply.text
     assert apply.json()["status"] == "APPLIED"
@@ -326,6 +328,8 @@ def test_http_test_failure_and_test_replay_are_durable(owner_api, monkeypatch):
             )
     monkeypatch.setattr(patch_owner_api, "TransactionalIsolatedPatchApplier", FakeApplier)
     monkeypatch.setattr(patch_owner_api, "IsolatedCopyTestRunner", FailedRunner)
+    monkeypatch.setattr(patch_owner_api, "_read_execution_json", lambda path: {"status": "APPLIED"})
+    monkeypatch.setattr(patch_owner_api, "_verify_applied_manifest", lambda row, project, execution, manifest: {"after_sha256": json.loads(execution["apply_result_json"])["after_sha256"]})
     assert client.post("/operator/patch-proposals/" + data["proposal_id"] + "/apply", headers=owner).status_code == 200
     path = "/operator/patch-proposals/" + data["proposal_id"] + "/tests"
     first = client.post(path, headers=owner, json={"test_paths": ["tests/test_module.py"]})
@@ -530,6 +534,7 @@ def test_http_test_unavailable_can_retry_same_copy_without_reapplying(owner_api,
         client, owner, monkeypatch, tmp_path, "TEST_UNAVAILABLE",
     )
     monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    monkeypatch.setattr(patch_owner_api, "_verify_applied_manifest", lambda row, project, execution, manifest: {"after_sha256": json.loads(execution["apply_result_json"])["after_sha256"]})
     old_result = {
         "status": "network_isolation_unavailable", "proposal_sha256": data["proposal_sha256"],
         "copy_sha256": copy_sha, "post_run_copy_sha256": None,

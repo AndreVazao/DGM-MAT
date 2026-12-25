@@ -484,6 +484,14 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
             payload = _verified_payload(row)
             if any(path not in payload["source_sha256"] for path in selected):
                 raise HTTPException(status_code=403, detail="Every selected test must be part of the verified applied-copy manifest.")
+            try:
+                bound_destination, bound_evidence, bound_source = _bound_execution_paths(project, proposal_id, execution)
+                applied_manifest = _read_execution_json(bound_evidence / "manifest.json")
+                verified_apply = _verify_applied_manifest(row, project, execution, applied_manifest)
+                if verified_apply["after_sha256"] != apply_result.get("after_sha256"):
+                    raise ValueError("execution_apply_hashes_disagree")
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail={"status": "TEST_RECOVERY_REQUIRED", "reason": type(exc).__name__}) from None
             changed = db.execute(
                 "UPDATE dgm_owner_patch_executions SET status='TESTING',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status=?",
                 (proposal_id, execution["status"]),
@@ -512,11 +520,11 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
                 if attempt > 100:
                     raise RuntimeError("test_result_retry_budget_exhausted")
         result = runner.run(
-            execution["evidence_directory"], selected,
+            bound_evidence, selected,
             expected_proposal_sha256=row["proposal_sha256"],
             expected_file_sha256=apply_result["after_sha256"],
-            expected_source_root=project["repo_root"],
-            expected_destination=execution["destination"],
+            expected_source_root=bound_source,
+            expected_destination=bound_destination,
             result_filename=result_filename,
         )
         result_data = asdict(result)
