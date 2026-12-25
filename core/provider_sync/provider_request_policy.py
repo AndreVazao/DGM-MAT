@@ -81,6 +81,10 @@ class ProviderRequestPolicy:
         if provider is None:
             return deny("provider_not_registered", "provider is not explicitly registered")
 
+        if getattr(provider, "transport_configured", False) is not True:
+            reason = getattr(provider, "availability_reason", "transport_not_configured")
+            return deny("provider_transport_unavailable", str(reason))
+
         try:
             available = provider.is_available()
         except Exception:
