@@ -7,6 +7,10 @@ from core.provider_sync.provider_registry import ProviderRegistry
 
 
 class HealthyProvider(ProviderBase):
+    def __init__(self, name):
+        super().__init__(name)
+        self.transport_configured = True
+
     def check_health(self):
         self.health_metrics["last_check"] = 1
         self.health_metrics["status"] = "ok"

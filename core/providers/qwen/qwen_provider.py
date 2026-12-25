@@ -1,32 +1,38 @@
 from typing import List, Dict, Any, Optional
-from core.providers.base.provider_base import ProviderBase
-from core.observability.logger import dgm_logger
+from core.providers.base.provider_base import ProviderBase, ProviderUnavailableError
+import time
 
 class QwenProvider(ProviderBase):
+    """Compatibility adapter disabled until a real transport is implemented."""
+
+    UNAVAILABLE_REASON = "transport_not_implemented"
+
     def __init__(self):
         super().__init__("qwen")
-        self.update_capabilities(
-            coding=0.88,
-            reasoning=0.88,
-            speed=0.92,
-            context_size=32000,
-            cost_profile="low"
-        )
+        self.capabilities.update({
+            "coding": 0.0, "reasoning": 0.0, "speed": 0.0,
+            "context_size": 0, "cost_profile": "unknown",
+        })
+        self.transport_configured = False
+        self.availability_reason = self.UNAVAILABLE_REASON
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
 
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        api_key = self.get_credential("api_key")
-        if not api_key:
-            self.health_metrics["status"] = "unauthorized"
-            return "Error: Qwen API key missing."
-
-        dgm_logger.info(f"QwenProvider: Sending chat request.")
-        self.record_latency(1500)
-        return "Qwen response placeholder"
+        raise ProviderUnavailableError(
+            "Qwen has no implemented execution transport; no request was sent."
+        )
 
     def check_health(self) -> Dict[str, Any]:
-        api_key = self.get_credential("api_key")
-        if not api_key:
-            self.health_metrics["status"] = "unauthorized"
-        else:
-            self.health_metrics["status"] = "ok"
-        return super().check_health()
+        now = time.time()
+        self.health_metrics["last_check_attempt"] = now
+        self.health_metrics["last_check"] = now
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
+        self.availability_reason = self.UNAVAILABLE_REASON
+        return {
+            "provider": self.name, "status": "unavailable", "available": False,
+            "reason": self.availability_reason,
+            "error_code": "TRANSPORT_NOT_IMPLEMENTED",
+            "provenance": None,
+        }

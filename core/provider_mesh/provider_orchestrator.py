@@ -10,44 +10,56 @@ class ProviderOrchestrator:
     def __init__(self):
         self.consensus = ConsensusEngine()
         self.ranker = ProviderRanker()
+        self.last_execution_provenance = None
 
     async def chat_with_fallback(self, messages: List[Dict[str, str]], preferred_provider: Optional[str] = None, **kwargs) -> str:
+        """Use only a verified, explicitly configured local zero-token transport.
+
+        This legacy facade is intentionally not a cloud/free-tier router. It never
+        iterates a provider priority list and never retries against another provider.
         """
-        Executes a chat request with automatic fallback logic.
-        """
-        providers_to_try = []
-        if preferred_provider:
-            providers_to_try.append(preferred_provider)
+        from core.providers.base.provider_base import ProviderUnavailableError
 
-        # Get all registered providers sorted by priority
-        all_providers = provider_registry.list_providers()
-        for p in all_providers:
-            if p not in providers_to_try:
-                providers_to_try.append(p)
-
-        last_error = None
-        for name in providers_to_try:
-            provider = provider_registry.get_provider(name)
-            if not provider or not provider.is_available():
-                continue
-
-            try:
-                dgm_logger.info(f"ProviderOrchestrator: Attempting chat with '{name}'")
-                response = await provider.chat(messages, **kwargs)
-                if response and not response.startswith("Error:"):
-                    return response
-                else:
-                    dgm_logger.warning(f"ProviderOrchestrator: Provider '{name}' returned error/empty.")
-                    last_error = response
-            except Exception as e:
-                dgm_logger.error(f"ProviderOrchestrator: Exception calling '{name}': {e}")
-                last_error = str(e)
-                # Mark as degraded if too many errors
-                provider.health_metrics["error_count"] += 1
-                if provider.health_metrics["error_count"] > 5:
-                    provider.set_cooldown(600) # 10 min cooldown
-
-        return f"All providers failed. Last error: {last_error}"
+        if preferred_provider not in (None, "ollama"):
+            raise ProviderUnavailableError("fallback_policy_free_local_only: remote/cloud providers are not eligible")
+        provider = provider_registry.get_provider("ollama")
+        if provider is None:
+            raise ProviderUnavailableError("provider_not_registered: ollama")
+        if (
+            getattr(provider, "transport_configured", False) is not True
+            or getattr(provider, "local_only", False) is not True
+            or provider.config.get("billing_mode") != "local_only"
+            or provider.config.get("cost_verified") is not True
+        ):
+            raise ProviderUnavailableError("fallback_policy_free_local_only: verified local transport required")
+        if provider.is_available() is not True:
+            health = provider.check_health()
+            if health.get("available") is not True:
+                reason = health.get("reason") or health.get("error_code") or "provider_unavailable"
+                raise ProviderUnavailableError(str(reason))
+        metadata_chat = getattr(provider, "chat_with_metadata", None)
+        if not callable(metadata_chat):
+            raise ProviderUnavailableError("provider_provenance_unavailable")
+        try:
+            generated = await metadata_chat(messages, **kwargs)
+        except Exception as exc:
+            raise ProviderUnavailableError("ollama_execution_failed") from exc
+        if not isinstance(generated, dict):
+            raise ProviderUnavailableError("invalid_provider_response")
+        response = generated.get("response")
+        provenance = generated.get("provenance")
+        if not isinstance(response, str) or not response.strip():
+            raise ProviderUnavailableError("invalid_provider_response")
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("provider") != "ollama"
+            or provenance.get("model") != provider.config.get("model")
+            or provenance.get("transport") != "http"
+            or provenance.get("scope") != "loopback_only"
+        ):
+            raise ProviderUnavailableError("invalid_provider_provenance")
+        self.last_execution_provenance = dict(provenance)
+        return response
 
     async def orchestrate_reasoning(self, query: str) -> str:
         dgm_logger.info(f"ProviderOrchestrator: Orchestrating multi-provider reasoning for: {query}")

@@ -85,6 +85,20 @@ class FccNvidiaProvider(ProviderBase):
         if not 1 <= request_timeout_seconds <= 60 or not 0.5 <= health_timeout_seconds <= 10:
             raise ValueError("FCC request timeouts are outside the permitted range")
 
+        parsed_base = urlparse((base_url or "").strip()) if base_url else None
+        self.transport_configured = bool(
+            parsed_base
+            and parsed_base.scheme == "http"
+            and parsed_base.hostname in LOOPBACK_HOSTS
+            and parsed_base.username is None
+            and parsed_base.password is None
+            and not parsed_base.query
+            and not parsed_base.fragment
+        )
+        self.availability_reason = (
+            "explicit_loopback_proxy_configured" if self.transport_configured
+            else "transport_not_explicitly_configured"
+        )
         self.config.update({
             "base_url": (base_url or os.getenv("DGM_FCC_BASE_URL", "http://127.0.0.1:8082")).rstrip("/"),
             "model": None,
