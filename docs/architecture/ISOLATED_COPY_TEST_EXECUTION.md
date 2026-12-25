@@ -8,7 +8,7 @@ IsolatedCopyTestRunner é o único caminho novo de execução para uma cópia cr
 
 - O chamador fornece apenas caminhos de ficheiros de teste; nunca comando, shell, executável, opção pytest, plugin ou ambiente.
 - Cada caminho tem de ser canónico, começar em tests/, terminar em .py e constar do mapa final_sha256 do manifesto APPLIED.
-- Antes de executar, o runner exige o proposal_sha256 e o mapa after_sha256 provenientes do PatchApplyResult ainda em memória. O manifesto tem de coincidir exatamente com esses valores e com o source_root/destination fornecidos pelo resultado de aplicação em memória; não basta confiar num manifesto editável em disco.
+- Antes de executar, o runner exige o proposal_sha256 e o mapa after_sha256 provenientes do PatchApplyResult ainda em memória. O manifesto tem de coincidir exatamente com esses valores e com o source_root/destination fornecidos pelo resultado de aplicação em memória; a identidade inode/device do diretório de cópia é confirmada e ficheiros com hardlinks são recusados. Não basta confiar num manifesto editável em disco.
 - Confirma ainda a localização da cópia, a separação face ao original, o conjunto exato de ficheiros e todos os hashes.
 - O argv pytest é construído internamente, sem shell. Usa configuração vazia, cache desativada e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1.
 - O ambiente herdado é limpo. Só são definidos PATH, HOME/TMP temporários e variáveis Python/pytest de segurança. Credenciais, proxies, PYTHONPATH, PYTEST_ADDOPTS e variáveis de plugins externos não são herdados.
@@ -16,7 +16,7 @@ IsolatedCopyTestRunner é o único caminho novo de execução para uma cópia cr
 
 ## Isolamento imposto pelo SO
 
-No Linux, a execução exige bubblewrap com namespaces de rede, PID e mount. Um bootstrap confiável confirma que o inode do namespace de rede difere do host, que não existem interfaces além de loopback e que não existe rota default externa. Só depois aplica limites CPU, tamanho de ficheiros, descritores, processos e core dumps e faz exec do pytest fixo. O namespace PID, die-with-parent e terminação do grupo limitam descendentes.
+No Linux, a execução exige bubblewrap executável, regular, pertencente a root e não gravável por grupo/outros, com namespaces de rede, PID e mount. Um bootstrap confiável confirma que o inode do namespace de rede difere do host, que não existem interfaces além de loopback e que não existe rota default externa. Só depois aplica limites CPU, tamanho de ficheiros, descritores, processos e core dumps e faz exec do pytest fixo. O namespace PID, die-with-parent e terminação do grupo limitam descendentes.
 
 Se bubblewrap não existir, a criação de namespaces for recusada ou qualquer prova falhar, nenhum teste do projeto é iniciado. Se os limites de recursos não puderem ser aplicados, o bootstrap também recusa o arranque com runner_error/resource_limits_unavailable. O resultado é network_isolation_unavailable.
 
