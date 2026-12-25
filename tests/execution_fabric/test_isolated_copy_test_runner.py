@@ -104,7 +104,7 @@ def test_runner_refuses_copy_not_marked_applied(tmp_path):
 
 
 def test_runner_rejects_test_file_not_in_manifest(tmp_path):
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_missing.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "test_path_not_in_applied_copy_manifest"
@@ -118,15 +118,15 @@ def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
         path.symlink_to(copy / "src/module.py")
     except OSError:
         pytest.skip("Symlink creation is not permitted on this host")
-    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "copy_contains_symlink"
 
 
 def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch):
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
-    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "network_isolation_unavailable"
     assert result.exit_code is None
     assert result.network_isolation == "not_proven"
@@ -137,7 +137,7 @@ def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(("exit_code", "expected"), [(0, "passed"), (1, "failed"), (124, "timed_out")])
 def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeypatch, exit_code, expected):
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: True)
@@ -173,7 +173,7 @@ def test_runner_requires_the_trusted_in_memory_apply_hashes(tmp_path):
 
 
 def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, monkeypatch):
-    _, copy, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: False)
@@ -214,10 +214,10 @@ def test_network_bootstrap_rejects_host_namespace_external_interface_and_route()
 def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux network namespace required")
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     result = run(
         IsolatedCopyTestRunner(timeout_seconds=20),
-        evidence, hashes, ["tests/test_network_guard.py"],
+        evidence, hashes, ["tests/test_network_guard.py"], original, copy,
     )
     if result.status == "network_isolation_unavailable":
         assert result.exit_code is None
