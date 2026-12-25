@@ -168,7 +168,7 @@ def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch
 def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeypatch, exit_code, expected):
     original, copy, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
-    monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner, "_trusted_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: True)
 
     def fake_capture(command, copy):
