@@ -141,7 +141,11 @@ class MemoryEngine:
         if domain is not None:
             items = [
                 item for item in items
-                if isinstance(item.get("provenance"), dict) and item["provenance"].get("domain") == domain
+                if isinstance(item.get("provenance"), dict)
+                and (
+                    item["provenance"].get("domain")
+                    or (item["provenance"].get("raw_provenance") or {}).get("domain")
+                ) == domain
             ]
         result = {**result, "items": items, "count": len(items), "requested_domain": domain}
         if not items and not result.get("stores_unavailable"):
