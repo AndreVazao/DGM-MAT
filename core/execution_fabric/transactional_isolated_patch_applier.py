@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import uuid
 from dataclasses import asdict, dataclass
@@ -118,6 +117,22 @@ def _safe_relative(value: object) -> str:
     return path.as_posix()
 
 
+def _resolve_directory_no_symlinks(value: str | Path, *, strict: bool = True) -> Path:
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    cursor = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise PatchValidationError("symlink_directory_component")
+    try:
+        resolved = raw.resolve(strict=strict)
+    except (OSError, RuntimeError):
+        raise PatchValidationError("directory_resolution_failed") from None
+    return resolved
+
+
 def _assert_no_symlink_components(root: Path, relative: str) -> Path:
     candidate = root
     for part in PurePosixPath(relative).parts:
@@ -176,6 +191,7 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
     hunks: list[_Hunk] = []
     i = cursor
     previous_old_end = -1
+    previous_new_end = -1
     while i < len(lines):
         match = _HUNK.fullmatch(lines[i])
         if not match:
@@ -185,7 +201,8 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
         new_start = int(match.group(3))
         new_count = int(match.group(4) or 1)
         old_index = old_start - 1 if old_count else old_start
-        if old_index < 0 or old_index < previous_old_end:
+        new_index = new_start - 1 if new_count else new_start
+        if old_index < 0 or old_index < previous_old_end or new_index < 0 or new_index < previous_new_end:
             raise PatchValidationError("overlapping_or_invalid_hunk_order")
         i += 1
         old_lines: list[str] = []
@@ -211,14 +228,9 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
                 raise PatchValidationError("hunk_count_overflow")
         if old_count != len(old_lines) or new_count != len(new_lines):
             raise PatchValidationError("hunk_count_mismatch")
-        if new_start != (old_start - old_count + new_count if old_count else old_start + new_count):
-            # Git's coordinates can differ for insertions; the old-side exact
-            # application below remains authoritative. Reject inconsistent metadata.
-            expected = old_start + (new_count - old_count)
-            if new_start != expected:
-                raise PatchValidationError("hunk_coordinate_mismatch")
         hunks.append(_Hunk(old_start, old_count, new_start, new_count, tuple(old_lines), tuple(new_lines)))
         previous_old_end = old_index + old_count
+        previous_new_end = new_index + new_count
     if not hunks:
         raise PatchValidationError("diff_without_hunks")
     return hunks, i
@@ -314,6 +326,8 @@ def _write_new_file(path: Path, data: bytes, mode: int = 0o600) -> None:
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags, mode)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb", closefd=False) as stream:
             stream.write(data)
             stream.flush()
@@ -323,7 +337,7 @@ def _write_new_file(path: Path, data: bytes, mode: int = 0o600) -> None:
     _fsync_directory(path.parent)
 
 
-def _atomic_replace(path: Path, data: bytes) -> None:
+def _atomic_replace(path: Path, data: bytes, mode: int = 0o600) -> None:
     if path.is_symlink() or not path.is_file():
         raise PatchCopyError("rollback_or_apply_target_not_regular")
     temporary = path.with_name(path.name + ".dgm-tmp-" + uuid.uuid4().hex)
@@ -332,6 +346,8 @@ def _atomic_replace(path: Path, data: bytes) -> None:
         flags |= os.O_NOFOLLOW
     descriptor = os.open(temporary, flags, 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb", closefd=False) as stream:
             stream.write(data)
             stream.flush()
@@ -403,6 +419,7 @@ class TransactionalIsolatedPatchApplier:
         repository_id: str,
         source_root: str | Path,
         allowed_paths: list[str] | tuple[str, ...] | set[str],
+        project_allowlist: Mapping[str, Mapping[str, Any]],
         destination: str | Path,
         evidence_directory: str | Path,
         fault_hook: Callable[[str, str | None], None] | None = None,
@@ -444,17 +461,30 @@ class TransactionalIsolatedPatchApplier:
             }
             if len(expected_hashes) > _MAX_FILES:
                 raise PatchValidationError("too_many_proposal_files")
-            supplied_allowlist = {_safe_relative(path) for path in allowed_paths}
-            if len(supplied_allowlist) != len(list(allowed_paths)) or set(expected_hashes) != supplied_allowlist:
+            selected = [_safe_relative(path) for path in allowed_paths]
+            supplied_allowlist = set(selected)
+            if len(supplied_allowlist) != len(selected) or set(expected_hashes) != supplied_allowlist:
                 raise PatchValidationError("proposal_paths_not_exactly_allowlisted")
-            if sum(len(_safe_relative(path).encode("utf-8")) for path in expected_hashes) > 4096:
+            if sum(len(path.encode("utf-8")) for path in expected_hashes) > 4096:
                 raise PatchValidationError("path_budget_exceeded")
-            source = Path(source_root).expanduser()
-            if source.is_symlink():
-                raise PatchValidationError("source_root_symlink")
-            source = source.resolve(strict=True)
-            if not source.is_dir():
-                raise PatchValidationError("source_root_not_directory")
+            if not isinstance(project_allowlist, Mapping):
+                raise PatchValidationError("host_project_allowlist_required")
+            project_config = project_allowlist.get(project_id)
+            if not isinstance(project_config, Mapping):
+                raise PatchValidationError("project_not_in_host_allowlist")
+            if project_config.get("repository_id") != repository_id:
+                raise PatchValidationError("repository_id_not_in_host_allowlist")
+            configured_root = project_config.get("repo_root")
+            configured_files = project_config.get("files")
+            if not isinstance(configured_root, (str, Path)) or not isinstance(configured_files, (list, tuple, set)):
+                raise PatchValidationError("host_project_allowlist_incomplete")
+            source = _resolve_directory_no_symlinks(source_root, strict=True)
+            allowed_by_host = {_safe_relative(path) for path in configured_files}
+            if not set(expected_hashes).issubset(allowed_by_host):
+                raise PatchValidationError("proposal_paths_exceed_host_allowlist")
+            configured_source = _resolve_directory_no_symlinks(configured_root, strict=True)
+            if configured_source != source or not source.is_dir():
+                raise PatchValidationError("source_root_not_host_allowlisted")
 
             total_bytes = 0
             source_bytes: dict[str, bytes] = {}
@@ -486,15 +516,16 @@ class TransactionalIsolatedPatchApplier:
 
             destination_path = Path(destination).expanduser()
             evidence_path = Path(evidence_directory).expanduser()
+            destination_parent = _resolve_directory_no_symlinks(destination_path.parent, strict=True)
+            evidence_parent = _resolve_directory_no_symlinks(evidence_path.parent, strict=True)
+            destination_path = destination_parent / destination_path.name
+            evidence_path = evidence_parent / evidence_path.name
             for candidate in (destination_path, evidence_path):
                 if candidate.is_symlink() or candidate.exists():
                     raise PatchCopyError("copy_or_evidence_already_exists")
-                if candidate.parent.is_symlink():
-                    raise PatchCopyError("copy_parent_symlink")
-                candidate.parent.resolve(strict=True)
             try:
-                destination_resolved = destination_path.parent.resolve(strict=True) / destination_path.name
-                evidence_resolved = evidence_path.parent.resolve(strict=True) / evidence_path.name
+                destination_resolved = destination_path
+                evidence_resolved = evidence_path
                 if destination_resolved == evidence_resolved:
                     raise PatchCopyError("copy_and_evidence_paths_collide")
                 destination_resolved.relative_to(source)
@@ -511,6 +542,23 @@ class TransactionalIsolatedPatchApplier:
                 raise PatchCopyError("evidence_inside_original_checkout")
             except ValueError:
                 pass
+            try:
+                destination_resolved.relative_to(evidence_resolved)
+                raise PatchCopyError("destination_nested_in_evidence")
+            except ValueError:
+                pass
+            try:
+                evidence_resolved.relative_to(destination_resolved)
+                raise PatchCopyError("evidence_nested_in_destination")
+            except ValueError:
+                pass
+
+            modes = {
+                path: stat.S_IMODE(_assert_no_symlink_components(source, path).stat().st_mode)
+                for path in expected_hashes
+            }
+            if any(mode & 0o7000 for mode in modes.values()):
+                raise PatchValidationError("special_permission_bits_denied")
 
             # Re-read immediately before consuming; stale base must consume nothing.
             for relative, expected in expected_hashes.items():
@@ -530,15 +578,10 @@ class TransactionalIsolatedPatchApplier:
                 raise PatchApprovalError("approval_not_consumed")
             consumed = True
 
-            inject("after_approval_consumed", None)
             _safe_new_directory(evidence_path)
-            _safe_new_directory(destination_path)
-            backup_root = evidence_path / "backup"
-            backup_root.mkdir(mode=0o700)
-            _fsync_directory(evidence_path)
             manifest = {
                 "schema_version": 1,
-                "status": "BACKING_UP",
+                "status": "APPROVAL_CONSUMED",
                 "approval_id": approval_id,
                 "approval_consumed": True,
                 "proposal_sha256": proposal_sha,
@@ -553,6 +596,7 @@ class TransactionalIsolatedPatchApplier:
                         "backup": "backup/" + path,
                         "before_sha256": before[path],
                         "after_sha256": after[path],
+                        "mode": modes[path],
                         "backup_complete": False,
                         "applied": False,
                     }
@@ -562,12 +606,20 @@ class TransactionalIsolatedPatchApplier:
                 "error_code": None,
             }
             _write_manifest(evidence_path, manifest)
+            inject("after_approval_consumed", None)
+
+            _safe_new_directory(destination_path)
+            backup_root = evidence_path / "backup"
+            backup_root.mkdir(mode=0o700)
+            _fsync_directory(evidence_path)
+            manifest["status"] = "BACKING_UP"
+            _write_manifest(evidence_path, manifest)
 
             # Full backup is durable before the first copy/apply write.
             for relative in sorted(source_bytes):
                 backup_path = backup_root.joinpath(*PurePosixPath(relative).parts)
                 backup_path.parent.mkdir(parents=True, exist_ok=True)
-                _write_new_file(backup_path, source_bytes[relative])
+                _write_new_file(backup_path, source_bytes[relative], 0o600)
                 manifest["files"][relative]["backup_complete"] = True
                 _write_manifest(evidence_path, manifest)
                 inject("after_backup_file", relative)
@@ -575,12 +627,13 @@ class TransactionalIsolatedPatchApplier:
                 if _sha(_read_safe_source(source, relative)) != expected:
                     raise PatchValidationError("source_changed_after_backup")
 
+            _write_new_file(evidence_path / "proposal.diff", diff.encode("utf-8"), 0o600)
             manifest["status"] = "COPYING"
             _write_manifest(evidence_path, manifest)
             for relative in sorted(source_bytes):
                 copy_path = destination_path.joinpath(*PurePosixPath(relative).parts)
                 copy_path.parent.mkdir(parents=True, exist_ok=True)
-                _write_new_file(copy_path, source_bytes[relative])
+                _write_new_file(copy_path, source_bytes[relative], modes[relative])
                 inject("after_copy_file", relative)
             for relative in source_bytes:
                 copied = destination_path.joinpath(*PurePosixPath(relative).parts)
@@ -597,7 +650,8 @@ class TransactionalIsolatedPatchApplier:
                     raise PatchCopyError("apply_target_not_regular")
                 if _sha(target.read_bytes()) != before[relative]:
                     raise PatchCopyError("copy_changed_before_patch")
-                _atomic_replace(target, patched[relative])
+                _atomic_replace(target, patched[relative], modes[relative])
+                changed = tuple(sorted(set(changed) | {relative}))
                 manifest["files"][relative]["applied"] = True
                 _write_manifest(evidence_path, manifest)
                 inject("after_patch_file", relative)
@@ -629,11 +683,14 @@ class TransactionalIsolatedPatchApplier:
                     if manifest_path.exists():
                         loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
                         if loaded.get("status") in {"APPLYING", "COPYING", "BACKING_UP", "ROLLBACK_FAILED"}:
-                            rollback_verified = self._rollback(
-                                destination_path, evidence_path, loaded
-                            )
-                            loaded["status"] = "ROLLED_BACK" if rollback_verified else "ROLLBACK_FAILED"
-                            loaded["rollback"] = {"attempted": True, "verified": rollback_verified}
+                            if loaded.get("status") == "APPLYING":
+                                rollback_verified = self._rollback(
+                                    destination_path, evidence_path, loaded
+                                )
+                                loaded["status"] = "ROLLED_BACK" if rollback_verified else "ROLLBACK_FAILED"
+                                loaded["rollback"] = {"attempted": True, "verified": rollback_verified}
+                            else:
+                                loaded["status"] = "FAILED_BEFORE_APPLY"
                             loaded["error_code"] = code
                             _write_manifest(evidence_path, loaded)
                 except BaseException:
@@ -644,9 +701,12 @@ class TransactionalIsolatedPatchApplier:
                     if manifest_path.exists():
                         loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
                         loaded["error_code"] = code
-                        loaded["status"] = "ROLLED_BACK" if rollback_verified is True else (
-                            "ROLLBACK_FAILED" if rollback_verified is False else "FAILED_BEFORE_APPLY"
-                        )
+                        if rollback_verified is True:
+                            loaded["status"] = "ROLLED_BACK"
+                        elif rollback_verified is False:
+                            loaded["status"] = "ROLLBACK_FAILED"
+                        elif loaded.get("status") not in {"FAILED_BEFORE_APPLY", "ROLLED_BACK"}:
+                            loaded["status"] = "FAILED_BEFORE_APPLY"
                         _write_manifest(evidence_path, loaded)
                 except BaseException:
                     pass
@@ -677,7 +737,7 @@ class TransactionalIsolatedPatchApplier:
                 raw = backup.read_bytes()
                 if _sha(raw) != item.get("before_sha256"):
                     return False
-                _atomic_replace(target, raw)
+                _atomic_replace(target, raw, int(item.get("mode", 0o600)))
                 if _sha(target.read_bytes()) != item.get("before_sha256"):
                     verified = False
             except BaseException:
@@ -708,16 +768,21 @@ class TransactionalIsolatedPatchApplier:
             raise PatchCopyError("destination_inside_original_checkout")
         except ValueError:
             pass
-        verified = TransactionalIsolatedPatchApplier._rollback(destination, evidence, manifest)
-        manifest["status"] = "ROLLED_BACK" if verified else "ROLLBACK_FAILED"
-        manifest["rollback"] = {"attempted": True, "verified": verified}
+        if status == "APPLYING":
+            verified = TransactionalIsolatedPatchApplier._rollback(destination, evidence, manifest)
+            manifest["status"] = "ROLLED_BACK" if verified else "ROLLBACK_FAILED"
+        else:
+            # No patch write is permitted before the durable APPLYING state.
+            verified = None
+            manifest["status"] = "FAILED_BEFORE_APPLY"
+        manifest["rollback"] = {"attempted": status == "APPLYING", "verified": verified}
         _write_manifest(evidence, manifest)
         return PatchApplyResult(
             "recovered_rollback" if verified else "rollback_unverified",
             manifest["approval_id"], True, str(destination), str(evidence),
             tuple(sorted(manifest.get("files", {}).keys())),
             {path: item["before_sha256"] for path, item in manifest["files"].items()},
-            {}, None if verified else "rollback_hash_mismatch", verified,
+            {}, None if verified is True else ("rollback_hash_mismatch" if verified is False else "interrupted_before_apply"), verified,
         )
 
 
