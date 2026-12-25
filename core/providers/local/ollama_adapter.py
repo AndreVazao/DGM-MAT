@@ -338,7 +338,8 @@ class OllamaProvider(ProviderBase):
         self.health_metrics["last_check_attempt"] = now
         if not self.config.get("configured"):
             self._installed_models = []
-            self.health_metrics["status"] = "unknown"
+            self.health_metrics["status"] = "unavailable"
+            self.health_metrics["last_check"] = now
             self.health_metrics["last_error_code"] = "OLLAMA_NOT_CONFIGURED"
             self.availability_reason = "not_configured"
             return {
@@ -388,10 +389,10 @@ class OllamaProvider(ProviderBase):
                 else "OLLAMA_UNAVAILABLE"
             )
             self.health_metrics["last_error_code"] = code
-            self.availability_reason = "provider_unavailable"
+            self.availability_reason = code.casefold()
             return {
                 "provider": self.name, "status": "unavailable", "available": False, "models": [],
-                "model": self.config.get("model"), "error_code": code, "error": str(exc), "reason": "provider_unavailable",
+                "model": self.config.get("model"), "error_code": code, "error": str(exc), "reason": self.availability_reason,
                 "provenance": None,
             }
 
