@@ -45,25 +45,50 @@ def make_applied_copy(tmp_path: Path):
         "    try: socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\n"
         "    except OSError: return\n"
         "    raise AssertionError('DNS unexpectedly succeeded')\n"
-    ).encode('utf-8')
-    files = {
+    ).encode("utf-8")
+    after_files = {
         "tests/test_sample.py": b"def test_ok():\n    assert 2 + 2 == 4\n",
         "src/module.py": b"VALUE = 42\n",
         "tests/test_network_guard.py": network_guard,
     }
-    hashes = {}
-    for relative, raw in files.items():
-        path = copy / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-        hashes[relative] = digest(raw)
+    before_files = dict(after_files)
+    before_files["src/module.py"] = b"VALUE = 1\n"
+    hashes, records = {}, {}
+    backup_root = evidence / "backup"
+    backup_root.mkdir()
+    for relative, after_raw in after_files.items():
+        before_raw = before_files[relative]
+        copy_path = copy / relative
+        source_path = original / relative
+        backup_path = backup_root / relative
+        for path in (copy_path, source_path, backup_path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        copy_path.write_bytes(after_raw)
+        source_path.write_bytes(before_raw)
+        backup_path.write_bytes(before_raw)
+        before_sha, after_sha = digest(before_raw), digest(after_raw)
+        hashes[relative] = after_sha
+        records[relative] = {
+            "backup": "backup/" + relative,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "mode": 0o644,
+            "backup_complete": True,
+            "applied": before_sha != after_sha,
+        }
     (original / "README.md").write_text("original stays intact\n", encoding="utf-8")
     manifest = {
-        "schema_version": 1, "status": "APPLIED", "approval_id": "approval-test",
-        "proposal_sha256": "a" * 64, "source_root": str(original),
+        "schema_version": 1,
+        "status": "APPLIED",
+        "approval_id": "approval-test",
+        "approval_consumed": True,
+        "proposal_sha256": "a" * 64,
+        "source_root": str(original),
         "destination": str(copy),
         "destination_identity": {"device": copy.stat().st_dev, "inode": copy.stat().st_ino},
-        "final_sha256": hashes, "changed_files": ["src/module.py"],
+        "files": records,
+        "final_sha256": hashes,
+        "changed_files": ["src/module.py"],
     }
     (evidence / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return original, copy, evidence, hashes
