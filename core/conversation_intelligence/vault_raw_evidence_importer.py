@@ -545,6 +545,8 @@ class VaultRawEvidenceImporter:
         try:
             padded = token + ("=" * (-len(token) % 4))
             decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+            if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != token:
+                raise ValueError("record_id encoding is not canonical")
             values = json.loads(decoded.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("record_id is invalid") from exc
@@ -601,8 +603,8 @@ class VaultRawEvidenceImporter:
                 clauses.append("lower(m.source_sha256) LIKE ?")
                 params.append(source.casefold() + "%")
             else:
-                clauses.append("lower(s.archive_relpath) LIKE ?")
-                params.append("%" + source.casefold() + "%")
+                clauses.append("instr(lower(s.archive_relpath), ?) > 0")
+                params.append(source.casefold())
         where = " AND ".join(clauses)
         with self._connect(read_only=True) as db:
             classification_table = db.execute(
@@ -702,8 +704,11 @@ class VaultRawEvidenceImporter:
                 raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
             if record_id in seen:
                 raise ValueError("Duplicate record_id in classification batch")
-            seen.add(record_id)
             source_sha256, conversation_id, message_id = self._parse_raw_record_id(record_id)
+            identity = (source_sha256, conversation_id, message_id)
+            if identity in seen:
+                raise ValueError("Duplicate raw message in classification batch")
+            seen.add(identity)
             normalized.append({
                 "record_id": record_id,
                 "source_sha256": source_sha256,
