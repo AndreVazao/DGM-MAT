@@ -8,7 +8,8 @@ IsolatedCopyTestRunner é o único caminho novo de execução para uma cópia cr
 
 - O chamador fornece apenas caminhos de ficheiros de teste; nunca comando, shell, executável, opção pytest, plugin ou ambiente.
 - Cada caminho tem de ser canónico, começar em tests/, terminar em .py e constar do mapa final_sha256 do manifesto APPLIED.
-- Antes de executar, o runner confirma o proposal_sha256, a localização da cópia, a separação face ao original, o conjunto exato de ficheiros e todos os hashes.
+- Antes de executar, o runner exige o proposal_sha256 e o mapa after_sha256 provenientes do PatchApplyResult ainda em memória. O manifesto tem de coincidir exatamente com esses valores; não basta confiar num manifesto editável em disco.
+- Confirma ainda a localização da cópia, a separação face ao original, o conjunto exato de ficheiros e todos os hashes.
 - O argv pytest é construído internamente, sem shell. Usa configuração vazia, cache desativada e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1.
 - O ambiente herdado é limpo. Só são definidos PATH, HOME/TMP temporários e variáveis Python/pytest de segurança. Credenciais, proxies, PYTHONPATH, PYTEST_ADDOPTS e variáveis de plugins externos não são herdados.
 - O filesystem do host é montado read-only; HOME, ROOT, RUN e o checkout original são mascarados; apenas a cópia aplicada é montada read-write e /tmp é temporário.
@@ -24,8 +25,8 @@ Windows e outros sistemas operativos recusam execução com network_isolation_un
 ## Evidência
 
 test-run-result.json é gravado junto do manifesto do applier e liga:
-- SHA-256 da proposta;
-- SHA-256 canónico da cópia antes da execução e depois da execução;
+- SHA-256 da proposta, comparado com o valor fornecido pelo resultado de aplicação em memória;
+- SHA-256 canónico da cópia antes da execução e depois da execução, calculado a partir do mapa after_sha256 confiável;
 - paths exatos de teste;
 - exit code / timeout;
 - stdout e stderr limitados e com redação de padrões de segredo;
