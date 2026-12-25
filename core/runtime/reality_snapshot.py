@@ -177,6 +177,14 @@ class RealitySnapshotService:
                 "healthy": healthy,
                 "available": available,
                 "availability_observed": availability_observed,
+                "availability_reason": (
+                    getattr(provider, "availability_reason", None) if provider else "not_registered"
+                ),
+                "provenance": (
+                    dict(provider.execution_provenance)
+                    if provider and isinstance(getattr(provider, "execution_provenance", None), dict)
+                    else None
+                ),
                 "status": status,
                 "latency": latency
             })
