@@ -41,7 +41,7 @@ def test_store_writes_valid_json_and_searchable_raw_record(tmp_path):
     item = found["items"][0]
     assert item["kind"] == "raw_source_evidence"
     assert item["verified_fact"] is False
-    assert item["provenance"]["domain"] == "episodic"
+    assert item["provenance"]["raw_provenance"]["domain"] == "episodic"
     assert item["provenance"]["source_sha256"] == saved["source_sha256"]
 
 
@@ -60,7 +60,7 @@ def test_domain_filter_does_not_cross_memory_domains(tmp_path):
     engine.store_memory("architecture", {"text": "same query phrase"}, project_id="alpha")
     found = engine.search_memory("same query phrase", "architecture", project_id="alpha")
     assert found["count"] == 1
-    assert found["items"][0]["provenance"]["domain"] == "architecture"
+    assert found["items"][0]["provenance"]["raw_provenance"]["domain"] == "architecture"
 
 
 def test_search_preserves_existing_typed_kind_and_provenance(tmp_path, monkeypatch):
