@@ -317,6 +317,37 @@ def _apply_hunks(original: bytes, hunks: list[_Hunk]) -> bytes:
 
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
+        # Open the directory with backup semantics and flush its metadata.
+        # If the filesystem/Windows API refuses this, fail closed; do not
+        # silently claim a durable transaction.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+        flush_buffers = kernel32.FlushFileBuffers
+        flush_buffers.argtypes = [wintypes.HANDLE]
+        flush_buffers.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        handle = create_file(
+            str(path), 0x80000000, 0x00000001 | 0x00000002 | 0x00000004,
+            None, 3, 0x02000000, None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        if handle == invalid:
+            raise OSError(ctypes.get_last_error(), "directory handle open failed", str(path))
+        try:
+            if not flush_buffers(handle):
+                raise OSError(ctypes.get_last_error(), "directory metadata flush failed", str(path))
+        finally:
+            close_handle(handle)
         return
     descriptor = os.open(path, os.O_RDONLY)
     try:
