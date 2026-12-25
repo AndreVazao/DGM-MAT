@@ -8,10 +8,10 @@ class ModelRouter:
     def __init__(self, local_fabric):
         self.local_fabric = local_fabric
         self.routing_table = {
-            "coding": ["ollama/llama3", "openai/gpt-4"],
-            "planning": ["ollama/mistral", "openai/gpt-4o"],
-            "summarization": ["ollama/phi3", "openai/gpt-3.5-turbo"],
-            "reasoning": ["ollama/deepseek-coder", "openai/o1-preview"]
+            "coding": ["ollama/llama3"],
+            "planning": ["ollama/mistral"],
+            "summarization": ["ollama/phi3"],
+            "reasoning": ["ollama/deepseek-coder"]
         }
 
     def route_task(self, task_category: str) -> Optional[Dict[str, str]]:
@@ -33,10 +33,7 @@ class ModelRouter:
                 if any(model_name in m for m in local_models[provider_name]):
                     return {"provider": provider_name, "model": model_name}
 
-            # If not local, and external allowed (hypothetical logic)
-            if provider_name == "openai":
-                # Check if API key exists etc.
-                return {"provider": "openai", "model": model_name}
+
 
         # Fallback to first available local model
         for p_name, models in local_models.items():
