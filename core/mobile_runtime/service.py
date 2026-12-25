@@ -583,6 +583,7 @@ class MobileConversationService:
 
             # Provider health is an observed fact, not a constructor default.
             # Refresh stale/missing observations only after explicit governed-chat opt-in.
+            health_observation = None
             metrics = getattr(provider, "health_metrics", {})
             last_check = metrics.get("last_check", 0) if isinstance(metrics, dict) else 0
             last_attempt = metrics.get("last_check_attempt", 0) if isinstance(metrics, dict) else 0
@@ -601,14 +602,30 @@ class MobileConversationService:
                 health_check = getattr(provider, "check_health", None)
                 if callable(health_check):
                     try:
-                        health_check()
+                        observation = health_check()
+                        health_observation = observation if isinstance(observation, dict) else None
                     except Exception:
                         # Readiness stays false; the chat request path remains fail-closed.
                         pass
 
             result["available"] = bool(provider.is_available())
+            result["health_provenance"] = (
+                health_observation.get("provenance")
+                if isinstance(health_observation, dict) and isinstance(health_observation.get("provenance"), dict)
+                else None
+            )
+            result["provenance"] = (
+                dict(provider.execution_provenance)
+                if isinstance(getattr(provider, "execution_provenance", None), dict)
+                else None
+            )
             if not result["available"]:
-                result["reason"] = "provider_not_healthy_or_quota_unavailable"
+                result["reason"] = (
+                    health_observation.get("reason")
+                    or health_observation.get("error_code")
+                    or getattr(provider, "availability_reason", None)
+                    or "provider_not_healthy_or_quota_unavailable"
+                )
             else:
                 result["reason"] = "ready"
         except Exception as exc:
