@@ -24,32 +24,31 @@ def make_applied_copy(tmp_path: Path):
     original.mkdir()
     copy.mkdir()
     evidence.mkdir()
+    network_guard = (
+        "import os, socket, time\\n"
+        f"ORIGINAL_ROOT = {str(original)!r}\\n"
+        "def test_fork_child_is_confined_to_pid_namespace():\\n"
+        "    if not hasattr(os, 'fork'): return\\n"
+        "    child = os.fork()\\n"
+        "    if child == 0:\\n"
+        "        time.sleep(60)\\n"
+        "        os._exit(0)\\n"
+        "    assert child > 0\\n"
+        "def test_original_checkout_is_masked():\\n"
+        "    assert not os.path.exists(os.path.join(ORIGINAL_ROOT, 'README.md'))\\n"
+        "def test_external_socket_denied():\\n"
+        "    try: socket.create_connection(('1.1.1.1', 53), timeout=1)\\n"
+        "    except OSError: return\\n"
+        "    raise AssertionError('external socket unexpectedly succeeded')\\n"
+        "def test_dns_denied():\\n"
+        "    try: socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\\n"
+        "    except OSError: return\\n"
+        "    raise AssertionError('DNS unexpectedly succeeded')\\n"
+    ).encode('utf-8')
     files = {
-        "tests/test_sample.py": b"def test_ok():\n    assert 2 + 2 == 4\n",
-        "src/module.py": b"VALUE = 42\n",
-        "tests/test_network_guard.py": (
-            b"import os, socket, time\n"
-            b"def test_fork_child_is_confined_to_pid_namespace():\n"
-            b"    if not hasattr(os, 'fork'):\n"
-            b"        return\n"
-            b"    child = os.fork()\n"
-            b"    if child == 0:\n"
-            b"        time.sleep(60)\n"
-            b"        os._exit(0)\n"
-            b"    assert child > 0\n"
-            b"def test_external_socket_denied():\n"
-            b"    try:\n"
-            b"        socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
-            b"    except OSError:\n"
-            b"        return\n"
-            b"    raise AssertionError('external socket unexpectedly succeeded')\n"
-            b"def test_dns_denied():\n"
-            b"    try:\n"
-            b"        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\n"
-            b"    except OSError:\n"
-            b"        return\n"
-            b"    raise AssertionError('DNS unexpectedly succeeded')\n"
-        ),
+        "tests/test_sample.py": b"def test_ok():\\n    assert 2 + 2 == 4\\n",
+        "src/module.py": b"VALUE = 42\\n",
+        "tests/test_network_guard.py": network_guard,
     }
     hashes = {}
     for relative, raw in files.items():
