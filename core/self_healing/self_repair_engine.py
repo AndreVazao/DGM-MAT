@@ -110,8 +110,8 @@ class SelfRepairEngine:
                     id="SELF-001",
                     category="self-test",
                     risk="LOW",
-                    description="Run the bounded DGM-MAT import/runtime smoke validation.",
-                    allowed_automatically=True,
+                    description="Run the DGM-MAT smoke validation only inside a verified APPLIED isolated copy.",
+                    allowed_automatically=False,
                 )
             )
         return actions
