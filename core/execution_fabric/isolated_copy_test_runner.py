@@ -134,6 +134,8 @@ class IsolatedCopyTestRunner:
         test_paths: Sequence[str],
         expected_proposal_sha256: str,
         expected_file_sha256: dict[str, str],
+        expected_source_root: str | Path,
+        expected_destination: str | Path,
     ):
         evidence = Path(evidence_directory).expanduser()
         if evidence.is_symlink() or not evidence.is_dir():
@@ -164,6 +166,10 @@ class IsolatedCopyTestRunner:
         if source_raw.is_symlink() or copy_raw.is_symlink():
             raise IsolatedCopyRunnerError("copy_or_original_symlink")
         source, copy = source_raw.resolve(strict=True), copy_raw.resolve(strict=True)
+        trusted_source = Path(expected_source_root).expanduser().resolve(strict=True)
+        trusted_copy = Path(expected_destination).expanduser().resolve(strict=True)
+        if source != trusted_source or copy != trusted_copy:
+            raise IsolatedCopyRunnerError("manifest_path_not_bound_to_apply_result")
         if not source.is_dir() or not copy.is_dir() or source == copy:
             raise IsolatedCopyRunnerError("copy_or_original_invalid")
         try:
@@ -382,6 +388,8 @@ class IsolatedCopyTestRunner:
         *,
         expected_proposal_sha256: str,
         expected_file_sha256: dict[str, str],
+        expected_source_root: str | Path,
+        expected_destination: str | Path,
     ) -> IsolatedTestRunResult:
         """Run only against hashes supplied from the in-memory apply result."""
         started = time.monotonic()
@@ -390,7 +398,8 @@ class IsolatedCopyTestRunner:
         selected: tuple[str, ...] = ()
         try:
             evidence, copy, source, proposal_sha, hashes, selected, copy_sha = self._load_copy(
-                evidence_directory, test_paths, expected_proposal_sha256, expected_file_sha256
+                evidence_directory, test_paths, expected_proposal_sha256, expected_file_sha256,
+                expected_source_root, expected_destination,
             )
             if sys.platform != "linux":
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
