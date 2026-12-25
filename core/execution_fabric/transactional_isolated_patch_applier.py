@@ -107,7 +107,7 @@ def _safe_relative(value: object) -> str:
     if "\\" in value or value.startswith("/") or re.match(r"^[A-Za-z]:", value):
         raise PatchValidationError("absolute_or_platform_path")
     path = PurePosixPath(value)
-    if path.as_posix() != value or any(part in {"", ".", ".."} for part in path.parts):
+    if not path.parts or path.as_posix() != value or any(part in {"", ".", ".."} for part in path.parts):
         raise PatchValidationError("path_traversal_or_noncanonical")
     if any(part.casefold() in _PROTECTED_PARTS for part in path.parts):
         raise PatchValidationError("protected_path")
@@ -530,11 +530,6 @@ class TransactionalIsolatedPatchApplier:
                     raise PatchCopyError("copy_and_evidence_paths_collide")
                 destination_resolved.relative_to(source)
                 raise PatchCopyError("destination_inside_original_checkout")
-            except ValueError:
-                pass
-            try:
-                source.relative_to(destination_path.parent.resolve(strict=True))
-                raise PatchCopyError("destination_parent_contains_original_checkout")
             except ValueError:
                 pass
             try:
