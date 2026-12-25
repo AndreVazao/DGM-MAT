@@ -66,7 +66,7 @@ def _initialize() -> None:
                 reason_code TEXT NOT NULL DEFAULT '')""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_owner ON dgm_owner_patch_proposals(operator_id, created_at_utc)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_events ON dgm_owner_patch_proposal_events(proposal_id, event_id)")
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, RuntimeError):
         raise HTTPException(status_code=503, detail="Proposal ledger unavailable; no operation was confirmed.") from None
 
 def _allowlisted_projects() -> dict[str, dict[str, Any]]:
@@ -163,11 +163,13 @@ def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: R
             row = _owned_proposal(db, proposal_id, principal["subject"])
             if row["status"] != "PROPOSED":
                 _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "replay")
+                db.commit()
                 raise HTTPException(status_code=409, detail="Proposal is no longer pending; replay refused.")
             expected = (row["proposal_sha256"], row["base_sha256"], row["context_sha256"])
             supplied = (body.proposal_sha256, body.base_sha256, body.context_sha256)
             if supplied != expected:
                 _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "hash_mismatch")
+                db.commit()
                 raise HTTPException(status_code=409, detail="Exact proposal/base/context hash mismatch.")
             try:
                 approval = _approval_store().create(principal=principal, proposal_sha256=expected[0], base_sha256=expected[1], context_sha256=expected[2], project_id=row["project_id"], repository_identity=row["repository_id"])
