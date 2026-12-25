@@ -66,10 +66,11 @@ def make_applied_copy(tmp_path: Path):
     return original, copy, evidence, hashes
 
 
-def run(runner, evidence, hashes, paths):
+def run(runner, evidence, hashes, paths, original, copy):
     return runner.run(
         evidence, paths, expected_proposal_sha256="a" * 64,
-        expected_file_sha256=hashes,
+        expected_file_sha256=hashes, expected_source_root=original,
+        expected_destination=copy,
     )
 
 
@@ -91,12 +92,12 @@ def test_closed_path_catalog_rejects_escape_and_options():
 
 
 def test_runner_refuses_copy_not_marked_applied(tmp_path):
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     path = evidence / "manifest.json"
     manifest = json.loads(path.read_text())
     manifest["status"] = "APPLYING"
     path.write_text(json.dumps(manifest))
-    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "copy_not_successfully_applied"
     assert result.exit_code is None
@@ -104,13 +105,13 @@ def test_runner_refuses_copy_not_marked_applied(tmp_path):
 
 def test_runner_rejects_test_file_not_in_manifest(tmp_path):
     _, _, evidence, hashes = make_applied_copy(tmp_path)
-    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_missing.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_missing.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "test_path_not_in_applied_copy_manifest"
 
 
 def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
-    _, copy, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     path = copy / "tests/test_sample.py"
     path.unlink()
     try:
@@ -149,7 +150,7 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
         return exit_code, "password=secret-value-123", "test output", True, 17
 
     monkeypatch.setattr(runner, "_capture", fake_capture)
-    result = run(runner, evidence, hashes, ["tests/test_sample.py"])
+    result = run(runner, evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == expected
     assert result.proposal_sha256 == "a" * 64
     assert result.copy_sha256
@@ -166,7 +167,7 @@ def test_runner_requires_the_trusted_in_memory_apply_hashes(tmp_path):
     _, _, evidence, hashes = make_applied_copy(tmp_path)
     altered = dict(hashes)
     altered["src/module.py"] = "0" * 64
-    result = run(IsolatedCopyTestRunner(), evidence, altered, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, altered, ["tests/test_sample.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "manifest_not_bound_to_apply_result"
 
@@ -176,7 +177,7 @@ def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, m
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: False)
-    result = run(runner, evidence, hashes, ["tests/test_sample.py"])
+    result = run(runner, evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "network_isolation_unavailable"
     assert result.exit_code is None
     assert result.network_isolation == "not_proven"
