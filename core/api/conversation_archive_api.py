@@ -191,6 +191,14 @@ class VaultRawClassificationBatchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @field_validator("items")
+    @classmethod
+    def validate_unique_record_ids(cls, values: list[VaultRawClassificationPair]) -> list[VaultRawClassificationPair]:
+        identifiers = [item.record_id for item in values]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("Duplicate record_id in classification batch")
+        return values
+
 
 @router.get("/vault/raw-unclassified")
 def list_vault_raw_unclassified(
