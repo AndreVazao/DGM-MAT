@@ -24,11 +24,11 @@ def setup_providers(monkeypatch):
 class PlaceholderProvider(ProviderBase):
     def __init__(self):
         super().__init__("placeholder")
-        self.health_metrics["last_check"] = 1
-        self.health_metrics["status"] = "ok"
+        self.transport_configured = False
+        self.availability_reason = "transport_not_implemented"
 
     async def chat(self, messages, **kwargs):
-        return "placeholder response"
+        raise RuntimeError("transport_not_implemented")
 
 
 def test_discovery():
@@ -48,14 +48,13 @@ def test_routing():
 
 
 @pytest.mark.asyncio
-async def test_fallback():
-    provider_registry.register("placeholder", PlaceholderProvider())
-    ollama = provider_registry.get_provider("ollama")
-    ollama.set_cooldown(60)
+async def test_fallback_never_uses_placeholder_or_cloud_provider():
+    with pytest.raises(ValueError, match="execution transport"):
+        provider_registry.register("placeholder", PlaceholderProvider())
 
     orchestrator = ProviderOrchestrator()
-    response = await orchestrator.chat_with_fallback(
-        [{"role": "user", "content": "hi"}]
-    )
-
-    assert response == "placeholder response"
+    with pytest.raises(RuntimeError, match="fallback_policy_free_local_only|provider_not_registered"):
+        await orchestrator.chat_with_fallback(
+            [{"role": "user", "content": "hi"}],
+            preferred_provider="nvidia_nim",
+        )
