@@ -28,8 +28,11 @@ class ProviderRoutingEngine:
         """
         cap = required_capability or task_type
         fallback_chain = capability_matrix.get_fallback_chain(cap)
+        # The legacy capability chain names cloud adapters and omits the
+        # only eligible local provider; eligibility, not the chain, decides.
+        candidates = list(dict.fromkeys([*fallback_chain, *self.providers]))
 
-        for provider_name in fallback_chain:
+        for provider_name in candidates:
             provider = self.providers.get(provider_name)
             if provider and self._eligible_local(provider) and provider.is_available():
                 dgm_logger.info(f"RoutingEngine: Routed {task_type} to {provider_name}")
@@ -43,16 +46,17 @@ class ProviderRoutingEngine:
         dgm_logger.warning(f"RoutingEngine: Handling failover for {failed_provider_name} ({task_type})")
 
         fallback_chain = capability_matrix.get_fallback_chain(task_type)
-        found_current = False
+        candidates = list(dict.fromkeys([*fallback_chain, *self.providers]))
+        found_current = failed_provider_name not in candidates
 
-        for provider_name in fallback_chain:
+        for provider_name in candidates:
             if provider_name == failed_provider_name:
                 found_current = True
                 continue
 
             if found_current:
                 provider = self.providers.get(provider_name)
-                if provider and provider.is_available():
+                if provider and self._eligible_local(provider) and provider.is_available():
                     dgm_logger.info(f"RoutingEngine: Failover routed to {provider_name}")
                     return provider
 

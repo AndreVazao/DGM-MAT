@@ -19,6 +19,9 @@ from core.providers.qwen.qwen_provider import QwenProvider
 from core.providers.openrouter.openrouter_provider import OpenRouterProvider
 from core.providers.z.z_provider import ZProvider
 from core.providers.poisongpt.poisongpt_provider import PoisonGPTProvider
+from core.providers.custom.custom_provider import CustomProvider
+from core.providers.openwebui.openwebui_provider import OpenWebUIProvider
+from core.providers.proxima.proxima_bridge import ProximaBridgeProvider
 from core.providers.local_ai_fabric.open_webui_adapter import OpenWebUIAdapter
 from core.providers.model_router import ModelRouter
 from core.providers.local.ollama_adapter import OllamaProvider
@@ -27,7 +30,8 @@ from core.providers.local.ollama_adapter import OllamaProvider
 PLACEHOLDERS = (
     OpenAIProvider, ChatGPTProvider, ClaudeProvider, GeminiProvider,
     GrokProvider, DeepSeekProvider, QwenProvider, OpenRouterProvider,
-    ZProvider, PoisonGPTProvider,
+    ZProvider, PoisonGPTProvider, CustomProvider,
+    OpenWebUIProvider, ProximaBridgeProvider,
 )
 
 
@@ -221,3 +225,69 @@ def test_base_provider_without_transport_cannot_be_registered():
     registry = ProviderRegistry()
     with pytest.raises(ValueError, match="no explicitly configured execution transport"):
         registry.register("unknown", ProviderBase("unknown"))
+
+
+@pytest.mark.parametrize("provider_type", (OpenWebUIProvider, ProximaBridgeProvider))
+def test_bridge_adapters_never_claim_auth_sync_or_conversations(provider_type):
+    provider = provider_type()
+    assert provider.authenticate() is False
+    assert provider.availability_reason == "session_verification_not_implemented"
+    with pytest.raises(ProviderUnavailableError, match="no implemented execution transport"):
+        provider.list_conversations()
+    with pytest.raises(ProviderUnavailableError, match="no implemented execution transport"):
+        provider.sync_conversation("any")
+
+
+def test_custom_endpoint_config_never_enables_placeholder_success():
+    provider = CustomProvider()
+    provider.config["endpoint"] = "https://example.invalid/v1"
+    health = provider.check_health()
+    assert health["status"] == "unavailable"
+    assert health["available"] is False
+    assert provider.is_available() is False
+    with pytest.raises(ProviderUnavailableError, match="no implemented execution transport"):
+        asyncio.run(provider.chat([{"role": "user", "content": "hello"}]))
+
+
+def test_routing_failover_never_falls_back_to_cloud_and_routes_local():
+    from core.providers.performance.provider_routing_engine import ProviderRoutingEngine
+
+    class Cloud(ProviderBase):
+        def __init__(self):
+            super().__init__("claude")
+            self.transport_configured = True
+            self.config.update({"billing_mode": "paid", "cost_verified": True})
+            self.health_metrics.update({"status": "ok", "last_check": 1})
+
+        def is_available(self):
+            return True
+
+    class Local(ProviderBase):
+        def __init__(self):
+            super().__init__("ollama")
+            self.transport_configured = True
+            self.local_only = True
+            self.config.update({"billing_mode": "local_only", "cost_verified": True})
+            self.health_metrics.update({"status": "ok", "last_check": 1})
+
+        def is_available(self):
+            return True
+
+    engine = ProviderRoutingEngine([Cloud(), Local()])
+    assert engine.route_request("coding").name == "ollama"
+    assert engine.handle_failover("chatgpt", "coding").name == "ollama"
+    with pytest.raises(RuntimeError, match="no_eligible_free_local_provider"):
+        ProviderRoutingEngine([Cloud()]).handle_failover("chatgpt", "coding")
+
+
+def test_adaptive_router_never_returns_cloud_model(monkeypatch):
+    from core.autonomy.continuous_runtime.adaptive_router import AdaptiveRouter
+
+    for key in ("DGM_OLLAMA_ENABLED", "DGM_OLLAMA_BASE_URL", "DGM_OLLAMA_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(RuntimeError, match="no_eligible_free_local_provider"):
+        AdaptiveRouter().route_request({})
+    monkeypatch.setenv("DGM_OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("DGM_OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("DGM_OLLAMA_MODEL", "qwen2.5:1.5b")
+    assert AdaptiveRouter().route_request({}) == "ollama"

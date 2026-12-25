@@ -728,7 +728,7 @@ def test_governed_chat_status_refreshes_missing_provider_health_after_explicit_o
 
     provider = FakeProvider()
     monkeypatch.setenv("DGM_MOBILE_GOVERNED_CHAT_ENABLED", "1")
-    monkeypatch.setenv("DGM_MOBILE_GOVERNED_PROVIDER", "fake-free-provider")
+    monkeypatch.setenv("DGM_MOBILE_GOVERNED_PROVIDER", "ollama")
     monkeypatch.setattr(registry_module, "initialize_default_providers", lambda: None)
     monkeypatch.setattr(registry_module.provider_registry, "get_provider", lambda provider_id: provider)
 

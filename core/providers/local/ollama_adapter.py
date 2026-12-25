@@ -375,7 +375,11 @@ class OllamaProvider(ProviderBase):
                 "error_code": None if available else "OLLAMA_MODEL_NOT_FOUND",
                 "base_url": self.config["base_url"], "latency_ms": round(latency_ms, 2),
                 "cost_profile": "local_zero_token",
-                "provenance": {"provider": "ollama", "model": selected, "transport": "http", "scope": "loopback_only"},
+                "reason": self.availability_reason,
+                "provenance": (
+                    {"provider": "ollama", "model": selected, "transport": "http", "scope": "loopback_only"}
+                    if available else None
+                ),
             }
         except (OllamaError, ValueError) as exc:
             self._installed_models = []

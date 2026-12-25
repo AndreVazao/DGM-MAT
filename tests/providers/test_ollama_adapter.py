@@ -169,6 +169,8 @@ def test_missing_configured_model_is_reported_without_pull():
         health = provider.check_health()
         assert health["available"] is False
         assert health["error_code"] == "OLLAMA_MODEL_NOT_FOUND"
+        assert health["reason"] == "model_not_installed"
+        assert health["provenance"] is None
         with pytest.raises(OllamaModelNotFoundError):
             provider.generate([{"role": "user", "content": "hello"}])
 
@@ -219,7 +221,9 @@ def test_health_never_claims_available_for_unconfigured_provider():
     result = provider.check_health()
     assert result["available"] is False
     assert result["error_code"] == "OLLAMA_NOT_CONFIGURED"
-    assert provider.health_metrics["last_check"] == 0
+    assert provider.health_metrics["last_check"] > 0
+    assert result["reason"] == "not_configured"
+    assert result["provenance"] is None
 
 
 def test_environment_proxy_settings_are_ignored_for_loopback(monkeypatch):
