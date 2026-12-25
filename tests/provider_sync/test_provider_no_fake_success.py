@@ -128,7 +128,7 @@ def test_governed_generate_denies_placeholder_before_calling_adapter():
     ))
 
     assert result.success is False
-    assert result.code == "provider_transport_unavailable"
+    assert result.code == "transport_not_implemented"
     assert result.response is None
     assert result.provenance is None
 
