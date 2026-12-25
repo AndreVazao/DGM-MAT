@@ -271,6 +271,25 @@ class IsolatedCopyTestRunner:
         except ValueError:
             return False
 
+    @staticmethod
+    def _trusted_bwrap() -> str | None:
+        candidate = shutil.which("bwrap")
+        if not candidate:
+            return None
+        try:
+            path = Path(candidate).resolve(strict=True)
+            info = path.stat()
+        except (OSError, RuntimeError):
+            return None
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or info.st_mode & 0o022
+            or not os.access(path, os.X_OK)
+        ):
+            return None
+        return str(path)
+
     def _sandbox_prefix(self, bwrap: str, copy: Path, source: Path, parent_inode: int) -> list[str]:
         command = [
             bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
@@ -363,6 +382,9 @@ class IsolatedCopyTestRunner:
         duration = int((time.monotonic() - started) * 1000)
         stdout, stderr = _redact(out.decode("utf-8", "replace")), _redact(err.decode("utf-8", "replace"))
         truncated = len(out) >= limit or len(err) >= limit
+        if len(stdout) > limit or len(stderr) > limit:
+            truncated = True
+            stdout, stderr = stdout[:limit], stderr[:limit]
         if timed_out:
             stderr = (stderr + "\n[pytest timeout; process group terminated]")[-limit:]
         return (124 if timed_out else int(process.returncode or 0), stdout, stderr, truncated, duration)
@@ -428,11 +450,11 @@ class IsolatedCopyTestRunner:
             )
             if sys.platform != "linux":
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
-            bwrap = shutil.which("bwrap")
+            bwrap = self._trusted_bwrap()
             if not bwrap:
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             parent_inode = os.stat("/proc/self/ns/net").st_ino
-            prefix = self._sandbox_prefix(str(Path(bwrap).resolve()), copy, source, parent_inode)
+            prefix = self._sandbox_prefix(bwrap, copy, source, parent_inode)
             if not self._probe_network(prefix):
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             pytest_args = ["-m", "pytest", "-q", "-c", "/dev/null", "-p", "no:cacheprovider", "--disable-warnings", *selected]
