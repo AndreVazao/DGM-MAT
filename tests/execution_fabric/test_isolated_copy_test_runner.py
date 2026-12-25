@@ -195,6 +195,9 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr(runner, "_trusted_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: True)
+    mountpoint = tmp_path / "runner-mountpoint"
+    mountpoint.mkdir()
+    monkeypatch.setattr(runner, "_create_mountpoint", lambda *_: mountpoint)
 
     def fake_capture(command, copy):
         assert "-m" in command and "pytest" in command
@@ -232,6 +235,9 @@ def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, m
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr(runner, "_trusted_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: False)
+    mountpoint = tmp_path / "runner-mountpoint"
+    mountpoint.mkdir()
+    monkeypatch.setattr(runner, "_create_mountpoint", lambda *_: mountpoint)
     result = run(runner, evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "network_isolation_unavailable"
     assert result.exit_code is None
