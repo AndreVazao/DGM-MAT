@@ -1,0 +1,366 @@
+"""Fail-closed pytest runner for a verified transactional isolated copy."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Sequence
+
+MAX_OUTPUT = 32768
+MAX_MANIFEST = 262144
+SHA = re.compile(r"^[0-9a-f]{64}$")
+REDACT = (
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*['""]?[^'""\s,;]{4,}"),
+    re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+BOOTSTRAP = r'''
+import os, sys, socket, resource
+expected = int(sys.argv[1])
+if os.stat("/proc/self/ns/net").st_ino == expected:
+    raise SystemExit(120)
+if {name for _, name in socket.if_nameindex()} - {"lo"}:
+    raise SystemExit(121)
+try:
+    routes = open("/proc/net/route", "r", encoding="ascii").read().splitlines()[1:]
+except OSError:
+    raise SystemExit(122)
+for line in routes:
+    fields = line.split()
+    if len(fields) >= 4 and fields[1] == "00000000" and fields[0] != "lo":
+        raise SystemExit(123)
+if sys.argv[2] == "probe":
+    raise SystemExit(0)
+cpu, fsize, nproc = (int(x) for x in sys.argv[3:6])
+for kind, limits in (
+    (resource.RLIMIT_CPU, (cpu, cpu + 1)),
+    (resource.RLIMIT_FSIZE, (fsize, fsize)),
+    (resource.RLIMIT_NOFILE, (64, 64)),
+    (resource.RLIMIT_NPROC, (nproc, nproc)),
+    (resource.RLIMIT_CORE, (0, 0)),
+):
+    try:
+        resource.setrlimit(kind, limits)
+    except (OSError, ValueError):
+        raise SystemExit(124)
+exe = sys.argv[6]
+os.execve(exe, [exe, *sys.argv[7:]], os.environ)
+'''
+
+
+class IsolatedCopyRunnerError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class IsolatedTestRunResult:
+    status: str
+    proposal_sha256: str
+    copy_sha256: str
+    post_run_copy_sha256: str | None
+    test_paths: tuple[str, ...]
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    output_truncated: bool
+    duration_ms: int
+    network_isolation: str
+    result_file: str | None
+    error_code: str | None = None
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _redact(value: str) -> str:
+    for pattern in REDACT:
+        value = pattern.sub("[REDACTED]", value)
+    return value
+
+
+def _safe_test_path(value: object) -> str:
+    if not isinstance(value, str) or not value or len(value) > 180 or "\\" in value or value.startswith("/"):
+        raise IsolatedCopyRunnerError("test_path_invalid")
+    path = PurePosixPath(value)
+    if path.as_posix() != value or any(p in {"", ".", ".."} for p in path.parts):
+        raise IsolatedCopyRunnerError("test_path_escape")
+    if len(path.parts) < 2 or path.parts[0] != "tests" or path.suffix.casefold() != ".py":
+        raise IsolatedCopyRunnerError("test_path_not_allowlisted")
+    return value
+
+
+def _regular_file(root: Path, relative: str) -> Path:
+    candidate = root
+    for part in PurePosixPath(relative).parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise IsolatedCopyRunnerError("copy_contains_symlink")
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        raise IsolatedCopyRunnerError("copy_path_escape_or_missing") from None
+    if not stat.S_ISREG(resolved.stat().st_mode):
+        raise IsolatedCopyRunnerError("copy_path_not_regular")
+    return resolved
+
+
+class IsolatedCopyTestRunner:
+    """Only runs a closed pytest argv inside verified Linux namespaces."""
+
+    def __init__(self, *, timeout_seconds: int = 120, output_limit: int = MAX_OUTPUT) -> None:
+        self.timeout_seconds = max(5, min(int(timeout_seconds), 300))
+        self.output_limit = max(2048, min(int(output_limit), MAX_OUTPUT))
+
+    def _load_copy(self, evidence_directory: str | Path, test_paths: Sequence[str]):
+        evidence = Path(evidence_directory).expanduser()
+        if evidence.is_symlink() or not evidence.is_dir():
+            raise IsolatedCopyRunnerError("evidence_directory_invalid")
+        evidence = evidence.resolve(strict=True)
+        manifest_path = evidence / "manifest.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise IsolatedCopyRunnerError("applied_manifest_missing")
+        raw = manifest_path.read_bytes()
+        if len(raw) > MAX_MANIFEST:
+            raise IsolatedCopyRunnerError("manifest_too_large")
+        manifest = json.loads(raw.decode("utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("status") != "APPLIED":
+            raise IsolatedCopyRunnerError("copy_not_successfully_applied")
+        proposal_sha = manifest.get("proposal_sha256")
+        hashes = manifest.get("final_sha256")
+        source_value, copy_value = manifest.get("source_root"), manifest.get("destination")
+        if not isinstance(proposal_sha, str) or not SHA.fullmatch(proposal_sha):
+            raise IsolatedCopyRunnerError("proposal_digest_invalid")
+        if not isinstance(hashes, dict) or not hashes or not isinstance(source_value, str) or not isinstance(copy_value, str):
+            raise IsolatedCopyRunnerError("applied_manifest_incomplete")
+        source_raw, copy_raw = Path(source_value), Path(copy_value)
+        if source_raw.is_symlink() or copy_raw.is_symlink():
+            raise IsolatedCopyRunnerError("copy_or_original_symlink")
+        source, copy = source_raw.resolve(strict=True), copy_raw.resolve(strict=True)
+        if not source.is_dir() or not copy.is_dir() or source == copy:
+            raise IsolatedCopyRunnerError("copy_or_original_invalid")
+        try:
+            copy.relative_to(source)
+            raise IsolatedCopyRunnerError("copy_inside_original_checkout")
+        except ValueError:
+            pass
+        normalized: dict[str, str] = {}
+        for relative, digest in hashes.items():
+            if not isinstance(relative, str) or not isinstance(digest, str) or not SHA.fullmatch(digest):
+                raise IsolatedCopyRunnerError("manifest_file_hash_invalid")
+            if "\\" in relative or relative.startswith("/") or ".." in PurePosixPath(relative).parts:
+                raise IsolatedCopyRunnerError("manifest_file_path_invalid")
+            normalized[relative] = digest
+        actual: set[str] = set()
+        for directory, dirnames, filenames in os.walk(copy, followlinks=False):
+            base = Path(directory)
+            if any((base / name).is_symlink() for name in dirnames + filenames):
+                raise IsolatedCopyRunnerError("copy_contains_symlink")
+            actual.update((base / name).relative_to(copy).as_posix() for name in filenames)
+        if actual != set(normalized):
+            raise IsolatedCopyRunnerError("copy_file_set_mismatch")
+        for relative, expected in normalized.items():
+            if _sha(_regular_file(copy, relative).read_bytes()) != expected:
+                raise IsolatedCopyRunnerError("copy_sha256_mismatch")
+        selected = tuple(sorted({_safe_test_path(p) for p in test_paths}))
+        if not selected or len(selected) > 12 or len(selected) != len(test_paths):
+            raise IsolatedCopyRunnerError("test_path_set_invalid")
+        if any(p not in normalized for p in selected):
+            raise IsolatedCopyRunnerError("test_path_not_in_applied_copy_manifest")
+        copy_sha = _sha(_canonical(dict(sorted(normalized.items()))))
+        return evidence, copy, source, proposal_sha, normalized, selected, copy_sha
+
+    @staticmethod
+    def _is_relative_to(path: Path, parent: Path) -> bool:
+        try:
+            path.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    def _sandbox_prefix(self, bwrap: str, copy: Path, source: Path, parent_inode: int) -> list[str]:
+        command = [
+            bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
+            "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+        ]
+        for protected in (Path("/home"), Path("/root"), Path("/run")):
+            if protected.exists() and protected.is_dir():
+                command.extend(["--tmpfs", str(protected)])
+        if not any(self._is_relative_to(source, p) for p in (Path("/home"), Path("/root"), Path("/run"))):
+            command.extend(["--tmpfs", str(source)])
+        command.extend([
+            "--bind", str(copy), str(copy), "--chdir", str(copy),
+            "--proc", "/proc", "--dev", "/dev", "--clearenv",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "HOME", "/tmp/dgm-test-home",
+            "--setenv", "TMPDIR", "/tmp", "--setenv", "TEMP", "/tmp", "--setenv", "TMP", "/tmp",
+            "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+            "--setenv", "PYTHONNOUSERSITE", "1",
+            "--setenv", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1",
+            "--setenv", "PYTEST_ADDOPTS", "", "--",
+            sys.executable, "-I", "-c", BOOTSTRAP, str(parent_inode),
+        ])
+        return command
+
+    def _probe_network(self, prefix: list[str]) -> bool:
+        try:
+            result = subprocess.run(
+                [*prefix, "probe"], shell=False, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
+                check=False, start_new_session=True, env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    def _capture(self, command: list[str], copy: Path):
+        process = subprocess.Popen(
+            command, shell=False, cwd=copy, env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True, close_fds=True,
+        )
+        out, err = bytearray(), bytearray()
+        limit = self.output_limit // 2
+
+        def drain(stream, buffer):
+            while True:
+                chunk = stream.read1(8192)
+                if not chunk:
+                    break
+                remaining = limit - len(buffer)
+                if remaining > 0:
+                    buffer.extend(chunk[:remaining])
+
+        readers = [
+            threading.Thread(target=drain, args=(process.stdout, out), daemon=True),
+            threading.Thread(target=drain, args=(process.stderr, err), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        started, timed_out = time.monotonic(), False
+        try:
+            process.wait(timeout=self.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                process.kill()
+            process.wait(timeout=5)
+        for reader in readers:
+            reader.join(timeout=3)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        duration = int((time.monotonic() - started) * 1000)
+        stdout, stderr = _redact(out.decode("utf-8", "replace")), _redact(err.decode("utf-8", "replace"))
+        truncated = len(out) >= limit or len(err) >= limit
+        if timed_out:
+            stderr = (stderr + "\n[pytest timeout; process group terminated]")[-limit:]
+        return (124 if timed_out else int(process.returncode or 0), stdout, stderr, truncated, duration)
+
+    @staticmethod
+    def _persist(evidence: Path, result: IsolatedTestRunResult) -> str:
+        target = evidence / "test-run-result.json"
+        if target.exists() or target.is_symlink():
+            raise IsolatedCopyRunnerError("test_result_already_exists")
+        payload = _canonical(asdict(result)) + b"\n"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            os.close(fd)
+        if os.name == "posix":
+            fd = os.open(evidence, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return str(target)
+
+    @staticmethod
+    def _post_run_sha(copy: Path, hashes: dict[str, str]) -> str | None:
+        try:
+            current = {p: _sha(_regular_file(copy, p).read_bytes()) for p in hashes}
+        except (OSError, IsolatedCopyRunnerError):
+            return None
+        return _sha(_canonical(dict(sorted(current.items()))))
+
+    def run(self, evidence_directory: str | Path, test_paths: Sequence[str]) -> IsolatedTestRunResult:
+        started = time.monotonic()
+        evidence = None
+        proposal_sha = copy_sha = ""
+        selected: tuple[str, ...] = ()
+        try:
+            evidence, copy, source, proposal_sha, hashes, selected, copy_sha = self._load_copy(
+                evidence_directory, test_paths
+            )
+            if sys.platform != "linux":
+                raise IsolatedCopyRunnerError("network_isolation_unavailable")
+            bwrap = shutil.which("bwrap")
+            if not bwrap:
+                raise IsolatedCopyRunnerError("network_isolation_unavailable")
+            parent_inode = os.stat("/proc/self/ns/net").st_ino
+            prefix = self._sandbox_prefix(str(Path(bwrap).resolve()), copy, source, parent_inode)
+            if not self._probe_network(prefix):
+                raise IsolatedCopyRunnerError("network_isolation_unavailable")
+            pytest_args = ["-m", "pytest", "-q", "-c", "/dev/null", "-p", "no:cacheprovider", "--disable-warnings", *selected]
+            command = [*prefix, "exec", str(self.timeout_seconds + 2), str(16 * 1024 * 1024), "32", sys.executable, *pytest_args]
+            code, stdout, stderr, truncated, duration = self._capture(command, copy)
+            status = "timed_out" if code == 124 else ("passed" if code == 0 else "failed")
+            result = IsolatedTestRunResult(
+                status, proposal_sha, copy_sha, self._post_run_sha(copy, hashes),
+                selected, code, stdout, stderr, truncated, duration,
+                "linux_bwrap_net_pid_mount_namespaces_verified", None, None,
+            )
+        except IsolatedCopyRunnerError as exc:
+            code = str(exc)
+            status = "network_isolation_unavailable" if code == "network_isolation_unavailable" else "refused"
+            result = IsolatedTestRunResult(
+                status, proposal_sha, copy_sha, None, selected, None, "", "", False,
+                int((time.monotonic() - started) * 1000), "not_proven", None, code,
+            )
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            result = IsolatedTestRunResult(
+                "runner_error", proposal_sha, copy_sha, None, selected, None, "", "", False,
+                int((time.monotonic() - started) * 1000), "not_proven", None, "runner_validation_or_io_error",
+            )
+        if evidence is not None:
+            try:
+                path = self._persist(evidence, result)
+                result = IsolatedTestRunResult(
+                    result.status, result.proposal_sha256, result.copy_sha256,
+                    result.post_run_copy_sha256, result.test_paths, result.exit_code,
+                    result.stdout, result.stderr, result.output_truncated,
+                    result.duration_ms, result.network_isolation, path, result.error_code,
+                )
+            except (OSError, IsolatedCopyRunnerError):
+                result = IsolatedTestRunResult(
+                    result.status, result.proposal_sha256, result.copy_sha256,
+                    result.post_run_copy_sha256, result.test_paths, result.exit_code,
+                    result.stdout, result.stderr, result.output_truncated,
+                    result.duration_ms, result.network_isolation, None,
+                    result.error_code or "result_persistence_failed",
+                )
+        return result
