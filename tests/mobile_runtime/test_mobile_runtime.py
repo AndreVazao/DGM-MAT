@@ -343,6 +343,7 @@ def test_governed_chat_uses_only_explicitly_enabled_free_provider(tmp_path, monk
 
         def __init__(self):
             super().__init__("nvidia_nim")
+            self.transport_configured = True
             self.config.update({"billing_mode": "free_tier", "cost_verified": True})
             self.capabilities["cost_profile"] = "free"
             self.health_metrics.update({
