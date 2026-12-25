@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import json
-import subprocess
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-from core.observability.logger import dgm_logger
 from core.repository_intelligence.portfolio_auditor import RepositoryAuditEngine
 from core.runtime.repository_root import resolve_repository_root
 
@@ -120,25 +117,10 @@ class SelfRepairEngine:
         return actions
 
     def _run_safe_action(self, action: dict[str, Any]) -> dict[str, Any]:
-        if action["id"] == "SELF-001":
-            command = ["python", "-c", "from core.bootstrap.runtime.bootstrap_engine import BootstrapEngine; c=BootstrapEngine('HEADLESS').prepare(); print(c.runtime_state)"]
-            try:
-                result = subprocess.run(
-                    command,
-                    cwd=str(self.repo_root),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-                ok = result.returncode == 0 and "prepared" in result.stdout
-                return {
-                    "status": "passed" if ok else "failed",
-                    "returncode": result.returncode,
-                    "stdout_tail": result.stdout[-2000:],
-                    "stderr_tail": result.stderr[-2000:],
-                }
-            except Exception as exc:
-                dgm_logger.error(f"SelfRepairEngine: self-test failed: {exc}")
-                return {"status": "failed", "error": str(exc)}
+        if action.get("id") == "SELF-001":
+            return {
+                "status": "blocked",
+                "error_code": "isolated_copy_required",
+                "message": "Runtime self-tests may run only through the verified applied-copy test runner.",
+            }
         return {"status": "not-implemented"}
