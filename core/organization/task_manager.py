@@ -258,6 +258,11 @@ class OrganizationTaskManager:
             self._tasks[task_id] = updated
             return deepcopy(updated)
 
+    def list_tasks(self) -> list[Task]:
+        """Return a stable read-only snapshot of all known tasks."""
+        with self._lock:
+            return [deepcopy(self._tasks[key]) for key in sorted(self._tasks)]
+
     def ready_tasks(self) -> list[Task]:
         with self._lock:
             return [
