@@ -175,10 +175,18 @@ def _parse_transcript(raw: bytes, suffix: str, operator_conversation_id: str | N
         if isinstance(payload, list):
             raw_messages = payload
         elif isinstance(payload, dict):
-            if conversation_id is None and isinstance(payload.get("conversation_id"), str):
-                conversation_id = payload["conversation_id"].strip() or None
-            if title is None and isinstance(payload.get("title"), str):
-                title = payload["title"].strip()[:500] or None
+            if "conversation_id" in payload:
+                file_conversation_id = payload["conversation_id"]
+                if not isinstance(file_conversation_id, str) or not file_conversation_id.strip() or len(file_conversation_id) > 500:
+                    raise ValueError("Transcript JSON conversation_id must be a non-empty string up to 500 characters")
+                if conversation_id is None:
+                    conversation_id = file_conversation_id.strip()
+            if "title" in payload:
+                file_title = payload["title"]
+                if not isinstance(file_title, str) or len(file_title) > 500:
+                    raise ValueError("Transcript JSON title must be a string up to 500 characters")
+                if title is None:
+                    title = file_title.strip() or None
             raw_messages = payload.get("messages")
         else:
             raise ValueError("Transcript JSON root must be an object or a message array")
@@ -244,7 +252,19 @@ class OperatorTranscriptRawImporter:
         # The provenance explicitly records that no conversation ID was supplied.
         stored_conversation_id = resolved_id or f"local-source:{digest}"
         imported_at = _now()
-        archive_relpath = f"operator-selected/{source.name}"
+        source_relative_path = None
+        for configured_root in os.environ.get("DGM_TRANSCRIPT_IMPORT_ROOTS", "").split(os.pathsep):
+            if not configured_root.strip():
+                continue
+            root = Path(configured_root).expanduser().resolve()
+            try:
+                source_relative_path = source.relative_to(root).as_posix()
+                break
+            except ValueError:
+                continue
+        if source_relative_path is None:
+            raise PermissionError("Selected transcript no longer belongs to its configured allowlist root")
+        archive_relpath = "operator-selected/" + source_relative_path
         prepared: list[tuple[Any, ...]] = []
         for sequence, message in enumerate(messages):
             body = message["text"]
@@ -254,6 +274,7 @@ class OperatorTranscriptRawImporter:
                 "source_kind": "operator_selected_local_transcript",
                 "source_sha256": digest,
                 "source_filename": source.name,
+                "source_relative_path": source_relative_path,
                 "source_size_bytes": len(raw),
                 "source_format": source.suffix.casefold().lstrip("."),
                 "provider": provider,
