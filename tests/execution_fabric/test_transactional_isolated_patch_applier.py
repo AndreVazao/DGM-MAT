@@ -160,19 +160,8 @@ def test_hunk_that_does_not_match_real_source_is_rejected_before_consumption(tmp
     assert result.approval_consumed is False
     assert not (tmp_path / "isolated-copy").exists()
     assert not (tmp_path / "evidence").exists()
-    with pytest.raises(PatchApprovalStateError):
-        store.consume(
-            approval.approval_id,
-            principal=OPERATOR,
-            proposal_sha256=proposal["proposal_sha256"],
-            base_sha256=proposal["base_sha256"],
-            context_sha256=TransactionalIsolatedPatchApplier.context_sha256(
-                project_id=PROJECT, repository_id=REPOSITORY,
-                source_sha256=proposal["source_sha256"],
-            ),
-            project_id=PROJECT,
-            repository_identity=REPOSITORY,
-        )
+    events = store.list_audit(approval.approval_id, principal=OPERATOR)
+    assert [event["event_type"] for event in events] == ["CREATED"]
 
 
 def test_changed_base_is_rejected_before_approval_consumption(tmp_path):
@@ -185,6 +174,8 @@ def test_changed_base_is_rejected_before_approval_consumption(tmp_path):
     assert result.approval_consumed is False
     assert not (tmp_path / "isolated-copy").exists()
     assert not (tmp_path / "evidence").exists()
+    events = store.list_audit(approval.approval_id, principal=OPERATOR)
+    assert [event["event_type"] for event in events] == ["CREATED"]
 
 
 def test_mid_apply_failure_rolls_back_every_copy_file_byte_for_byte(tmp_path):
