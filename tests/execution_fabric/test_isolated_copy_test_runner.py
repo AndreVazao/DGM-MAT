@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from core.execution_fabric.worktree_runtime import WorktreeRuntime
+from core.sandbox.isolated_runtime import IsolatedRuntime
 from core.execution_fabric.isolated_copy_test_runner import (
     IsolatedCopyRunnerError,
     IsolatedCopyTestRunner,
@@ -70,6 +72,16 @@ def run(runner, evidence, hashes, paths):
         evidence, paths, expected_proposal_sha256="a" * 64,
         expected_file_sha256=hashes,
     )
+
+
+def test_legacy_git_worktree_execution_is_disabled():
+    runtime = WorktreeRuntime.__new__(WorktreeRuntime)
+    assert runtime.execute_in_worktree("legacy-task", ["python", "-m", "pytest", "-q", "tests"]) is None
+
+    adapter = IsolatedRuntime(worktree_runtime=runtime)
+    result = adapter.run_safe("/not-used", ["python", "-m", "pytest"], "legacy-task")
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "network_isolation_unavailable"
 
 
 def test_closed_path_catalog_rejects_escape_and_options():
