@@ -334,3 +334,122 @@ def test_context_file_not_touched_by_diff_is_still_copied_and_verified(tmp_path)
     assert (tmp_path / "isolated-copy/src/a.txt").read_bytes() == b"alpha=2\nkeep-a\n"
     assert (tmp_path / "isolated-copy/src/b.txt").read_bytes() == b"beta=1\nkeep-b\n"
     assert result.after_sha256["src/b.txt"] == result.before_sha256["src/b.txt"]
+
+
+def test_index_mode_disagreeing_with_source_executable_bit_is_rejected(tmp_path):
+    source, proposal, store, approval, allowlist = setup(tmp_path)
+    proposal["diff"] = proposal["diff"].replace(
+        "index 1111111..2222222 100644", "index 1111111..2222222 100755"
+    )
+    proposal["proposal_sha256"] = digest(proposal["diff"].encode())
+    approval = store.create(
+        principal=OPERATOR,
+        proposal_sha256=proposal["proposal_sha256"],
+        base_sha256=proposal["base_sha256"],
+        context_sha256=TransactionalIsolatedPatchApplier.context_sha256(
+            project_id=PROJECT, repository_id=REPOSITORY,
+            source_sha256=proposal["source_sha256"],
+        ),
+        project_id=PROJECT,
+        repository_identity=REPOSITORY,
+        expires_in_seconds=300,
+    )
+
+    result = apply(tmp_path, source, proposal, store, approval, allowlist)
+
+    assert result.status == "rejected_before_consumption"
+    assert result.approval_consumed is False
+    assert not (tmp_path / "isolated-copy").exists()
+    assert not (tmp_path / "evidence").exists()
+
+
+@pytest.mark.parametrize(
+    "stage", ["after_approval_consumed", "after_backup_file"]
+)
+def test_interruption_before_destination_exists_is_recoverable(tmp_path, stage):
+    source, proposal, store, approval, allowlist = setup(tmp_path)
+
+    def interrupt(current, relative):
+        if current == stage:
+            raise SimulatedProcessInterruption()
+
+    interrupted = apply(
+        tmp_path, source, proposal, store, approval, allowlist,
+        fault_hook=interrupt,
+    )
+    assert interrupted.status == "approval_consumed_interrupted_recovery_required"
+    assert not (tmp_path / "isolated-copy").exists()
+
+    recovered = TransactionalIsolatedPatchApplier.recover_interrupted(
+        tmp_path / "evidence"
+    )
+
+    assert recovered.rollback_verified is None
+    manifest = json.loads((tmp_path / "evidence/manifest.json").read_text())
+    assert manifest["status"] == "FAILED_BEFORE_APPLY"
+
+
+def test_tampered_manifest_destination_does_not_write_victim(tmp_path):
+    source, proposal, store, approval, allowlist = setup(tmp_path)
+
+    def interrupt(stage, relative):
+        if stage == "after_patch_file" and relative == "src/a.txt":
+            raise SimulatedProcessInterruption()
+
+    apply(tmp_path, source, proposal, store, approval, allowlist, fault_hook=interrupt)
+    victim = tmp_path / "victim"
+    (victim / "src").mkdir(parents=True)
+    (victim / "src/a.txt").write_bytes(b"alpha=2\nkeep-a\n")
+    (victim / "src/b.txt").write_bytes(b"beta=1\nkeep-b\n")
+    manifest_path = tmp_path / "evidence/manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["destination"] = str(victim)
+    victim_stat = victim.stat()
+    manifest["destination_identity"] = {
+        "device": victim_stat.st_dev, "inode": victim_stat.st_ino,
+    }
+    manifest_path.write_text(json.dumps(manifest))
+
+    recovered = TransactionalIsolatedPatchApplier.recover_interrupted(
+        tmp_path / "evidence"
+    )
+
+    assert recovered.rollback_verified is False
+    assert (victim / "src/a.txt").read_bytes() == b"alpha=2\nkeep-a\n"
+    assert (victim / "src/b.txt").read_bytes() == b"beta=1\nkeep-b\n"
+
+
+def test_corrupt_manifest_fails_closed_and_rollback_can_be_retried(tmp_path):
+    from core.execution_fabric.transactional_isolated_patch_applier import (
+        PatchCopyError,
+    )
+
+    source, proposal, store, approval, allowlist = setup(tmp_path)
+    original = {
+        "src/a.txt": (source / "src/a.txt").read_bytes(),
+        "src/b.txt": (source / "src/b.txt").read_bytes(),
+    }
+
+    def interrupt(stage, relative):
+        if stage == "after_patch_file" and relative == "src/a.txt":
+            raise SimulatedProcessInterruption()
+
+    apply(tmp_path, source, proposal, store, approval, allowlist, fault_hook=interrupt)
+    manifest_path = tmp_path / "evidence/manifest.json"
+    good_manifest = manifest_path.read_text()
+    manifest_path.write_text("{not json")
+    with pytest.raises(PatchCopyError):
+        TransactionalIsolatedPatchApplier.recover_interrupted(tmp_path / "evidence")
+    manifest_path.write_text(good_manifest)
+
+    backup = tmp_path / "evidence/backup/src/b.txt"
+    good_backup = backup.read_bytes()
+    backup.write_bytes(b"tampered\n")
+    first = TransactionalIsolatedPatchApplier.recover_interrupted(tmp_path / "evidence")
+    assert first.rollback_verified is False
+    backup.write_bytes(good_backup)
+    second = TransactionalIsolatedPatchApplier.recover_interrupted(tmp_path / "evidence")
+    assert second.rollback_verified is True
+    assert {
+        path: (tmp_path / "isolated-copy" / path).read_bytes() for path in original
+    } == original

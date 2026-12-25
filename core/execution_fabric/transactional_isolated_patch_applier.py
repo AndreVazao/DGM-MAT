@@ -42,9 +42,10 @@ _PROTECTED_PARTS = {
     ".git", ".ssh", "secret", "secrets", "credential", "credentials",
     "token", "tokens", "private", "certificates",
 }
+_MARKER_NAME = ".dgm-transaction-marker.json"
 _PROTECTED_NAMES = {
     ".env", ".env.local", ".env.production", "credentials.json",
-    "secrets.json", "id_rsa", "id_ed25519",
+    "secrets.json", "id_rsa", "id_ed25519", _MARKER_NAME,
 }
 _BINARY_SUFFIXES = {
     ".exe", ".dll", ".so", ".dylib", ".bin", ".dat", ".db", ".sqlite",
@@ -244,7 +245,9 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
     return hunks, i
 
 
-def _parse_diff(diff: object, allowed: set[str]) -> dict[str, list[_Hunk]]:
+def _parse_diff(
+    diff: object, allowed: set[str]
+) -> tuple[dict[str, list[_Hunk]], dict[str, int]]:
     if not isinstance(diff, str) or not diff:
         raise PatchValidationError("diff_missing")
     encoded = diff.encode("utf-8")
@@ -258,6 +261,7 @@ def _parse_diff(diff: object, allowed: set[str]) -> dict[str, list[_Hunk]]:
         raise PatchValidationError("diff_header_invalid")
     starts.append(len(lines))
     parsed: dict[str, list[_Hunk]] = {}
+    index_modes: dict[str, int] = {}
     for start, end in zip(starts, starts[1:]):
         section = lines[start:end]
         if len(section) < 5:
@@ -271,8 +275,11 @@ def _parse_diff(diff: object, allowed: set[str]) -> dict[str, list[_Hunk]]:
             raise PatchValidationError("diff_path_outside_exact_allowlist")
         i = 1
         if i < len(section) and section[i].startswith("index "):
-            if not _INDEX.fullmatch(section[i]):
+            index_match = _INDEX.fullmatch(section[i])
+            if not index_match:
                 raise PatchValidationError("diff_index_invalid")
+            if index_match.group(1):
+                index_modes[old_path] = int(index_match.group(1), 8)
             i += 1
         if i + 1 >= len(section) or section[i] != f"--- a/{old_path}" or section[i + 1] != f"+++ b/{new_path}":
             raise PatchValidationError("existing_file_modification_only")
@@ -283,7 +290,7 @@ def _parse_diff(diff: object, allowed: set[str]) -> dict[str, list[_Hunk]]:
         parsed[old_path] = hunks
     if not parsed or not set(parsed).issubset(allowed):
         raise PatchValidationError("diff_must_modify_only_proposal_file_set")
-    return parsed
+    return parsed, index_modes
 
 
 def _apply_hunks(original: bytes, hunks: list[_Hunk]) -> bytes:
@@ -434,6 +441,48 @@ def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
             pass
         raise
 
+def _write_marker(destination: Path, approval_id: str, proposal_sha: str) -> None:
+    """Bind the isolated copy to this transaction.
+
+    Recovery only writes to a directory carrying this marker, so a tampered
+    manifest cannot redirect rollback writes to an unrelated directory that
+    the applier never created (planting the marker would require write
+    access to that directory in the first place).
+    """
+    payload = _canonical(
+        {"approval_id": approval_id, "proposal_sha256": proposal_sha}
+    ) + b"\n"
+    _write_new_file(destination / _MARKER_NAME, payload, 0o600)
+
+
+def _marker_matches(destination: Path, manifest: dict[str, Any]) -> bool:
+    marker = destination / _MARKER_NAME
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return False
+        raw = marker.read_bytes()
+        if len(raw) > 4096:
+            return False
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(value, dict)
+        and value.get("approval_id") == manifest.get("approval_id")
+        and value.get("proposal_sha256") == manifest.get("proposal_sha256")
+    )
+
+
+def _remove_marker(destination: Path) -> None:
+    try:
+        marker = destination / _MARKER_NAME
+        if marker.is_file() and not marker.is_symlink():
+            marker.unlink()
+            _fsync_directory(destination)
+    except OSError:
+        pass
+
+
 def _safe_new_directory(path: Path) -> None:
     if path.exists() or path.is_symlink():
         raise PatchCopyError("copy_or_evidence_already_exists")
@@ -560,7 +609,7 @@ class TransactionalIsolatedPatchApplier:
                 project_id=project_id, repository_id=repository_id,
                 source_sha256=expected_hashes,
             )
-            parsed = _parse_diff(diff, set(expected_hashes))
+            parsed, index_modes = _parse_diff(diff, set(expected_hashes))
             patched: dict[str, bytes] = {
                 path: _apply_hunks(source_bytes[path], hunks)
                 for path, hunks in parsed.items()
@@ -613,6 +662,12 @@ class TransactionalIsolatedPatchApplier:
             }
             if any(mode & 0o7000 for mode in modes.values()):
                 raise PatchValidationError("special_permission_bits_denied")
+            # Git records only the executable bit in the index mode; a diff
+            # whose index mode disagrees with the source executable bit is a
+            # mode change, which this applier never performs.
+            for path, index_mode in index_modes.items():
+                if bool(index_mode & 0o111) != bool(modes[path] & 0o111):
+                    raise PatchValidationError("diff_mode_change_denied")
 
             # Re-read immediately before consuming; stale base must consume nothing.
             for relative, expected in expected_hashes.items():
@@ -682,6 +737,7 @@ class TransactionalIsolatedPatchApplier:
 
             _write_new_file(evidence_path / "proposal.diff", diff.encode("utf-8"), 0o600)
             _safe_new_directory(destination_path)
+            _write_marker(destination_path, approval_id, proposal_sha)
             destination_stat = destination_path.stat()
             manifest["destination_identity"] = {
                 "device": int(destination_stat.st_dev),
@@ -727,6 +783,7 @@ class TransactionalIsolatedPatchApplier:
             manifest["final_sha256"] = after
             manifest["changed_files"] = sorted(changed_paths)
             _write_manifest(evidence_path, manifest)
+            _remove_marker(destination_path)
             changed = tuple(sorted(changed_paths))
             return PatchApplyResult(
                 "applied_to_isolated_copy", approval_id, True,
@@ -770,6 +827,8 @@ class TransactionalIsolatedPatchApplier:
                         _write_manifest(evidence_path, loaded)
                 except BaseException:
                     pass
+            if rollback_verified is True and destination_path is not None:
+                _remove_marker(destination_path)
             return PatchApplyResult(
                 ("approval_consumed_interrupted_recovery_required" if simulated_interruption else "approval_consumed_apply_failed") if consumed else "rejected_before_consumption",
                 approval_id, consumed,
@@ -786,6 +845,8 @@ class TransactionalIsolatedPatchApplier:
         identity = manifest.get("destination_identity")
         current_stat = destination.stat()
         if not isinstance(identity, dict) or identity.get("device") != current_stat.st_dev or identity.get("inode") != current_stat.st_ino:
+            return False
+        if not _marker_matches(destination, manifest):
             return False
         verified = True
         for relative, item in files.items():
@@ -835,17 +896,47 @@ class TransactionalIsolatedPatchApplier:
         manifest_path = evidence / "manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise PatchCopyError("manifest_missing_or_symlink")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise PatchCopyError("manifest_corrupt") from None
+        if not isinstance(manifest, dict):
+            raise PatchCopyError("manifest_shape_invalid")
         status = manifest.get("status")
-        if status not in {"APPLYING", "COPYING", "BACKING_UP", "ROLLBACK_FAILED"}:
+        if status not in {
+            "APPROVAL_CONSUMED", "BACKING_UP", "COPYING",
+            "APPLYING", "ROLLBACK_FAILED",
+        }:
             raise PatchCopyError("transaction_not_recoverable")
+        files = manifest.get("files")
+        if (
+            not isinstance(manifest.get("destination"), str)
+            or not isinstance(manifest.get("source_root"), str)
+            or not isinstance(manifest.get("approval_id"), str)
+            or not isinstance(files, dict)
+            or not files
+            or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("before_sha256"), str)
+                or not isinstance(item.get("after_sha256"), str)
+                or not isinstance(item.get("backup"), str)
+                for item in files.values()
+            )
+        ):
+            raise PatchCopyError("manifest_shape_invalid")
         destination = Path(manifest["destination"])
         source = Path(manifest["source_root"])
         if source.is_symlink() or destination.is_symlink():
             raise PatchCopyError("recovery_path_symlink")
+        # Before APPLYING no patch write has happened and the destination
+        # copy may not exist yet; recovery then only closes the journal.
+        destination_exists = destination.is_dir()
+        if status in {"APPLYING", "ROLLBACK_FAILED"} and not destination_exists:
+            raise PatchCopyError("recovery_destination_missing")
         try:
             source = _resolve_directory_no_symlinks(source, strict=True)
-            destination = _resolve_directory_no_symlinks(destination, strict=True)
+            if destination_exists:
+                destination = _resolve_directory_no_symlinks(destination, strict=True)
         except PatchValidationError:
             raise PatchCopyError("recovery_path_resolution_failed") from None
         try:
@@ -868,14 +959,17 @@ class TransactionalIsolatedPatchApplier:
             raise PatchCopyError("evidence_nested_in_destination")
         except ValueError:
             pass
-        if status == "APPLYING":
+        if status in {"APPLYING", "ROLLBACK_FAILED"}:
             verified = TransactionalIsolatedPatchApplier._rollback(destination, evidence, manifest)
             manifest["status"] = "ROLLED_BACK" if verified else "ROLLBACK_FAILED"
         else:
             # No patch write is permitted before the durable APPLYING state.
             verified = None
             manifest["status"] = "FAILED_BEFORE_APPLY"
-        manifest["rollback"] = {"attempted": status == "APPLYING", "verified": verified}
+        manifest["rollback"] = {
+            "attempted": status in {"APPLYING", "ROLLBACK_FAILED"},
+            "verified": verified,
+        }
         stale_manifest_tmp = evidence / "manifest.json.tmp"
         if stale_manifest_tmp.exists():
             if stale_manifest_tmp.is_symlink() or not stale_manifest_tmp.is_file():
@@ -883,6 +977,8 @@ class TransactionalIsolatedPatchApplier:
             stale_manifest_tmp.unlink()
             _fsync_directory(evidence)
         _write_manifest(evidence, manifest)
+        if verified is True:
+            _remove_marker(destination)
         return PatchApplyResult(
             "recovered_rollback" if verified else "rollback_unverified",
             manifest["approval_id"], True, str(destination), str(evidence),
