@@ -25,6 +25,21 @@ def make_applied_copy(tmp_path: Path):
     files = {
         "tests/test_sample.py": b"def test_ok():\n    assert 2 + 2 == 4\n",
         "src/module.py": b"VALUE = 42\n",
+        "tests/test_network_guard.py": (
+            b"import socket\\n"
+            b"def test_external_socket_denied():\\n"
+            b"    try:\\n"
+            b"        socket.create_connection(('1.1.1.1', 53), timeout=1)\\n"
+            b"    except OSError:\\n"
+            b"        return\\n"
+            b"    raise AssertionError('external socket unexpectedly succeeded')\\n"
+            b"def test_dns_denied():\\n"
+            b"    try:\\n"
+            b"        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\\n"
+            b"    except OSError:\\n"
+            b"        return\\n"
+            b"    raise AssertionError('DNS unexpectedly succeeded')\\n"
+        ),
     }
     hashes = {}
     for relative, raw in files.items():
@@ -39,7 +54,7 @@ def make_applied_copy(tmp_path: Path):
         "destination": str(copy), "final_sha256": hashes, "changed_files": ["src/module.py"],
     }
     (evidence / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    return original, copy, evidence
+    return original, copy, evidence, hashes
 
 
 def test_closed_path_catalog_rejects_escape_and_options():
@@ -50,12 +65,12 @@ def test_closed_path_catalog_rejects_escape_and_options():
 
 
 def test_runner_refuses_copy_not_marked_applied(tmp_path):
-    _, _, evidence = make_applied_copy(tmp_path)
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
     path = evidence / "manifest.json"
     manifest = json.loads(path.read_text())
     manifest["status"] = "APPLYING"
     path.write_text(json.dumps(manifest))
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
     assert result.status == "refused"
     assert result.error_code == "copy_not_successfully_applied"
     assert result.exit_code is None
@@ -63,13 +78,13 @@ def test_runner_refuses_copy_not_marked_applied(tmp_path):
 
 def test_runner_rejects_test_file_not_in_manifest(tmp_path):
     _, _, evidence = make_applied_copy(tmp_path)
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_missing.py"])
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_missing.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
     assert result.status == "refused"
     assert result.error_code == "test_path_not_in_applied_copy_manifest"
 
 
 def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
-    _, copy, evidence = make_applied_copy(tmp_path)
+    _, copy, evidence, hashes = make_applied_copy(tmp_path)
     path = copy / "tests/test_sample.py"
     path.unlink()
     path.symlink_to(copy / "src/module.py")
@@ -104,7 +119,7 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
         return exit_code, "password=secret-value-123", "test output", True, 17
 
     monkeypatch.setattr(runner, "_capture", fake_capture)
-    result = runner.run(evidence, ["tests/test_sample.py"])
+    result = runner.run(evidence, ["tests/test_sample.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
     assert result.status == expected
     assert result.proposal_sha256 == "a" * 64
     assert result.copy_sha256
@@ -158,30 +173,12 @@ def test_network_bootstrap_rejects_host_namespace_external_interface_and_route()
 def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux network namespace required")
-    _, copy, evidence = make_applied_copy(tmp_path)
-    network_test = copy / "tests/test_network_guard.py"
-    network_test.write_text(
-        "import socket\n"
-        "def test_external_socket_denied():\n"
-        "    try:\n"
-        "        socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
-        "    except OSError:\n"
-        "        return\n"
-        "    raise AssertionError('external socket unexpectedly succeeded')\n"
-        "def test_dns_denied():\n"
-        "    try:\n"
-        "        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\n"
-        "    except OSError:\n"
-        "        return\n"
-        "    raise AssertionError('DNS unexpectedly succeeded')\n",
-        encoding="utf-8",
-    )
-    manifest_path = evidence / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["final_sha256"]["tests/test_network_guard.py"] = digest(network_test.read_bytes())
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
     result = IsolatedCopyTestRunner(timeout_seconds=20).run(
-        evidence, ["tests/test_network_guard.py"]
+        evidence,
+        ["tests/test_network_guard.py"],
+        expected_proposal_sha256="a" * 64,
+        expected_file_sha256=hashes,
     )
     if result.status == "network_isolation_unavailable":
         assert result.exit_code is None
@@ -190,7 +187,7 @@ def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
 
 
 def test_original_checkout_is_never_the_test_copy(tmp_path):
-    original, copy, evidence = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     assert original != copy
     assert json.loads((evidence / "manifest.json").read_text())["destination"] == str(copy)
     assert (original / "README.md").read_text(encoding="utf-8") == "original stays intact\n"
