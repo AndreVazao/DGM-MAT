@@ -702,8 +702,6 @@ class VaultRawEvidenceImporter:
                 raise ValueError("record_id is invalid")
             if kind not in allowed_kinds:
                 raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
-            if record_id in seen:
-                raise ValueError("Duplicate record_id in classification batch")
             source_sha256, conversation_id, message_id = self._parse_raw_record_id(record_id)
             identity = (source_sha256, conversation_id, message_id)
             if identity in seen:
