@@ -90,6 +90,8 @@ def evaluate_agent_readiness(
     missing_permissions = required_permissions - (granted_permissions & department_permissions)
     if missing_permissions:
         reasons.append("missing_permission")
+    if agent.status is not AgentStatus.AVAILABLE:
+        reasons.append("not_configured")
 
     task_evidence = _durable_task_evidence(agent.agent_id, task_manager)
     if task_evidence is None:
