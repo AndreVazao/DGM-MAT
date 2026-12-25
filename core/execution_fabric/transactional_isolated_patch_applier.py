@@ -776,6 +776,10 @@ class TransactionalIsolatedPatchApplier:
         evidence = Path(evidence_directory).expanduser()
         if evidence.is_symlink() or not evidence.is_dir():
             raise PatchCopyError("evidence_directory_invalid")
+        try:
+            evidence = _resolve_directory_no_symlinks(evidence, strict=True)
+        except PatchValidationError:
+            raise PatchCopyError("evidence_directory_symlink_or_invalid") from None
         manifest_path = evidence / "manifest.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
             raise PatchCopyError("manifest_missing_or_symlink")
@@ -788,8 +792,28 @@ class TransactionalIsolatedPatchApplier:
         if source.is_symlink() or destination.is_symlink():
             raise PatchCopyError("recovery_path_symlink")
         try:
+            source = _resolve_directory_no_symlinks(source, strict=True)
+            destination = _resolve_directory_no_symlinks(destination, strict=True)
+        except PatchValidationError:
+            raise PatchCopyError("recovery_path_resolution_failed") from None
+        try:
             destination.relative_to(source)
             raise PatchCopyError("destination_inside_original_checkout")
+        except ValueError:
+            pass
+        try:
+            evidence.relative_to(source)
+            raise PatchCopyError("evidence_inside_original_checkout")
+        except ValueError:
+            pass
+        try:
+            destination.relative_to(evidence)
+            raise PatchCopyError("destination_nested_in_evidence")
+        except ValueError:
+            pass
+        try:
+            evidence.relative_to(destination)
+            raise PatchCopyError("evidence_nested_in_destination")
         except ValueError:
             pass
         if status == "APPLYING":
