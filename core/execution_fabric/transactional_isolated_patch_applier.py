@@ -360,10 +360,18 @@ def _atomic_replace(path: Path, data: bytes, mode: int = 0o600) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        try:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
+                _fsync_directory(path.parent)
+        except OSError:
+            pass
+        raise
     finally:
         os.close(descriptor)
-    os.replace(temporary, path)
-    _fsync_directory(path.parent)
 
 
 def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
@@ -381,10 +389,18 @@ def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        os.replace(temporary, final)
+        _fsync_directory(directory)
+    except BaseException:
+        try:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
+                _fsync_directory(directory)
+        except OSError:
+            pass
+        raise
     finally:
         os.close(descriptor)
-    os.replace(temporary, final)
-    _fsync_directory(directory)
 
 
 def _safe_new_directory(path: Path) -> None:
@@ -759,6 +775,11 @@ class TransactionalIsolatedPatchApplier:
                     return False
                 if stat.S_IMODE(target.stat().st_mode) != int(item.get("mode", 0o600)):
                     return False
+                for temporary in target.parent.glob(target.name + ".dgm-tmp-*"):
+                    if temporary.is_symlink() or not temporary.is_file():
+                        return False
+                    temporary.unlink()
+                _fsync_directory(target.parent)
                 _atomic_replace(target, raw, int(item.get("mode", 0o600)))
                 if _sha(target.read_bytes()) != item.get("before_sha256"):
                     verified = False
@@ -824,6 +845,12 @@ class TransactionalIsolatedPatchApplier:
             verified = None
             manifest["status"] = "FAILED_BEFORE_APPLY"
         manifest["rollback"] = {"attempted": status == "APPLYING", "verified": verified}
+        stale_manifest_tmp = evidence / "manifest.json.tmp"
+        if stale_manifest_tmp.exists():
+            if stale_manifest_tmp.is_symlink() or not stale_manifest_tmp.is_file():
+                raise PatchCopyError("stale_manifest_temp_not_regular")
+            stale_manifest_tmp.unlink()
+            _fsync_directory(evidence)
         _write_manifest(evidence, manifest)
         return PatchApplyResult(
             "recovered_rollback" if verified else "rollback_unverified",
