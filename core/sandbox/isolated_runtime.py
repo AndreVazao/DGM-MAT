@@ -1,7 +1,7 @@
 """Fail-closed adapter over the bounded Git worktree validation runtime."""
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import asdict
 from typing import Any, Sequence
 
 from core.execution_fabric.worktree_runtime import WorktreeRuntime
@@ -21,28 +21,29 @@ class IsolatedRuntime:
         return str(worktree_path)
 
     def run_safe(self, sandbox_path: str, command: Sequence[str], task_id: str) -> dict[str, Any]:
-        """Delegate only fixed validation commands to WorktreeRuntime."""
-        if not isinstance(task_id, str):
-            return {"status": "rejected", "error": "Invalid task ID."}
-        branch_name = f"dgm-sandbox-{task_id}"
-        try:
-            expected = self.worktree_runtime._target_for(branch_name)
-            supplied = Path(sandbox_path).expanduser().resolve()
-            if not supplied.exists() or not supplied.samefile(expected):
-                return {"status": "rejected", "error": "Sandbox path does not match the registered task worktree."}
-        except (OSError, ValueError):
-            return {"status": "rejected", "error": "Sandbox path is invalid or not registered."}
-
-        result = self.worktree_runtime.execute_in_worktree(branch_name, command)
-        if result is None:
-            return {"status": "rejected", "error": "Command is outside the bounded validation catalogue or the worktree is unavailable."}
-        status = "timeout" if result.returncode == 124 else "success" if result.returncode == 0 else "failed"
+        """Legacy worktree execution is disabled because it cannot prove network isolation."""
         return {
-            "status": status,
-            "exit_code": result.returncode,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
+            "status": "rejected",
+            "error_code": "network_isolation_unavailable",
+            "error": "Tests may run only in a verified APPLIED isolated copy.",
         }
+
+    def run_applied_copy_tests(
+        self,
+        evidence_directory: str,
+        test_paths: Sequence[str],
+        *,
+        expected_proposal_sha256: str,
+        expected_file_sha256: dict[str, str],
+    ) -> dict[str, Any]:
+        """Run closed pytest paths against trusted in-memory #441 apply digests."""
+        result = self.worktree_runtime.execute_in_isolated_copy(
+            evidence_directory,
+            test_paths,
+            expected_proposal_sha256=expected_proposal_sha256,
+            expected_file_sha256=expected_file_sha256,
+        )
+        return asdict(result)
 
     def terminate_task(self, task_id: str) -> bool:
         # Validation currently runs synchronously; there is no detached process handle.
