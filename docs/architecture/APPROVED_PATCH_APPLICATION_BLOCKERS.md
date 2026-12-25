@@ -58,6 +58,8 @@
 - Failure after approval consumption is reported as `approval_consumed_apply_failed` (or `approval_consumed_interrupted_recovery_required`); the approval is not reusable. Failure before consumption creates no copy or evidence directory.
 - This module is not wired into an API/UI or autonomous agent. It has no test runner, Git integration, commit, push, merge, or project-code execution path.
 
+- Focused tests in `tests/execution_fabric/test_transactional_isolated_patch_applier.py` cover multi-file application, context-only files, mismatched hunks, stale base, symlink/secret rejection, pre-existing destination, mid-apply byte-for-byte rollback, simulated hard interruption/recovery, and original-checkout integrity. They were authored but deliberately not run in this pass.
+
 ## Required implementation gates
 
 1. **Content-addressed approval — service implemented, integration pending:** a durable approval record binds exact proposal_sha256, base_sha256, context_sha256, explicit project_id, repository identity, operator identity and UTC creation/expiry. Creation requires OPERATOR principal. Consumption/revocation are transactional and single-use; the acceptance suite covers lifecycle, divergence, expiry, authorization and concurrency. The service is not yet exposed through an HTTP/UI route or connected to an executor.
