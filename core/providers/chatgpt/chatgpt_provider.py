@@ -1,36 +1,38 @@
 from typing import List, Dict, Any, Optional
-from core.providers.base.provider_base import ProviderBase
-from core.providers.browser.browser_manager import BrowserManager
-from core.observability.logger import dgm_logger
+from core.providers.base.provider_base import ProviderBase, ProviderUnavailableError
+import time
 
 class ChatGPTProvider(ProviderBase):
+    """Compatibility adapter disabled until a real transport is implemented."""
+
+    UNAVAILABLE_REASON = "transport_not_implemented"
+
     def __init__(self):
         super().__init__("chatgpt")
-        self.browser_manager = BrowserManager()
-        self.browser = None
-        self.update_capabilities(
-            coding=0.95,
-            reasoning=0.98,
-            speed=0.7,
-            context_size=128000,
-            cost_profile="high"
-        )
-
-    def authenticate(self) -> bool:
-        """Authenticates via browser session."""
-        self.browser = self.browser_manager.start()
-        page = self.browser.new_page()
-        page.goto("https://chatgpt.com")
-        # In real operation, we'd check for session cookies
-        dgm_logger.info("ChatGPTProvider: Authenticated via browser session.")
-        return True
+        self.capabilities.update({
+            "coding": 0.0, "reasoning": 0.0, "speed": 0.0,
+            "context_size": 0, "cost_profile": "unknown",
+        })
+        self.transport_configured = False
+        self.availability_reason = self.UNAVAILABLE_REASON
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
 
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        dgm_logger.info("ChatGPTProvider: Sending request via browser or API.")
-        self.record_latency(3000)
-        return "ChatGPT response placeholder"
+        raise ProviderUnavailableError(
+            "ChatGPT has no implemented execution transport; no request was sent."
+        )
 
     def check_health(self) -> Dict[str, Any]:
-        # For ChatGPT, we might check if the browser session is still valid
-        self.health_metrics["status"] = "ok"
-        return super().check_health()
+        now = time.time()
+        self.health_metrics["last_check_attempt"] = now
+        self.health_metrics["last_check"] = now
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
+        self.availability_reason = self.UNAVAILABLE_REASON
+        return {
+            "provider": self.name, "status": "unavailable", "available": False,
+            "reason": self.availability_reason,
+            "error_code": "TRANSPORT_NOT_IMPLEMENTED",
+            "provenance": None,
+        }
