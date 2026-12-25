@@ -230,7 +230,7 @@ def test_runner_requires_the_trusted_in_memory_apply_hashes(tmp_path):
 def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, monkeypatch):
     original, copy, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
-    monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner, "_trusted_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: False)
     result = run(runner, evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "network_isolation_unavailable"
@@ -260,6 +260,7 @@ def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_
     assert "--unshare-net" in prefix
     assert "--unshare-pid" in prefix
     assert "--die-with-parent" in prefix
+    assert prefix.index("--bind") < prefix.index("--tmpfs")
 
 
 def test_network_bootstrap_rejects_host_namespace_external_interface_and_route():
