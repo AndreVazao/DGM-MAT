@@ -77,7 +77,9 @@ def test_worktree_runtime_rejects_path_traversal_and_invalid_task_ids(tmp_path):
     assert not (tmp_path / "escape").exists()
 
 
-def test_worktree_runtime_runs_only_allowlisted_pytest_target(tmp_path):
+def test_worktree_runtime_never_executes_even_allowlisted_pytest(tmp_path):
+    # Execution moved to IsolatedCopyTestRunner against an APPLIED plain
+    # copy; a Git worktree must never run project code again.
     repo = _repository(tmp_path / 'repo')
     tests = repo / 'tests'
     tests.mkdir()
@@ -93,81 +95,8 @@ def test_worktree_runtime_runs_only_allowlisted_pytest_target(tmp_path):
         ['python', '-m', 'pytest', '-q', 'tests/test_ok.py'],
     )
 
-    assert result is not None
-    assert result.returncode == 0
-    assert '1 passed' in result.stdout
+    assert result is None
     assert runtime.cleanup_sandbox('mission_validation') is True
-
-
-def test_worktree_validation_bounds_captured_output(tmp_path):
-    repo = _repository(tmp_path / 'repo')
-    tests = repo / 'tests'
-    tests.mkdir()
-    (tests / 'test_noisy.py').write_text(
-        'def test_noisy():\n    print("x" * 20000)\n    assert False\n',
-        encoding='utf-8',
-    )
-    _git(repo, 'add', 'tests')
-    _git(repo, 'commit', '-m', 'add noisy validation test')
-    runtime = WorktreeRuntime(
-        tmp_path / 'worktrees', repo_path=repo, output_limit=1024
-    )
-    sandbox = runtime.create_sandbox('mission_output')
-    assert sandbox is not None
-
-    result = runtime.execute_in_worktree(
-        'dgm-sandbox-mission_output',
-        ['python', '-m', 'pytest', '-q', 'tests/test_noisy.py'],
-    )
-
-    assert result is not None
-    assert result.returncode == 1
-    assert len(result.stdout) <= 1024
-    assert len(result.stderr) <= 1024
-    assert runtime.cleanup_sandbox('mission_output') is True
-
-
-def test_worktree_validation_timeout_is_reported_and_process_is_stopped(tmp_path):
-    repo = _repository(tmp_path / 'repo')
-    tests = repo / 'tests'
-    tests.mkdir()
-    (tests / 'test_slow.py').write_text(
-        'import time\ndef test_slow():\n    time.sleep(15)\n',
-        encoding='utf-8',
-    )
-    _git(repo, 'add', 'tests')
-    _git(repo, 'commit', '-m', 'add slow validation test')
-    runtime = WorktreeRuntime(
-        tmp_path / 'worktrees', repo_path=repo, command_timeout=5
-    )
-    sandbox = runtime.create_sandbox('mission_timeout')
-    assert sandbox is not None
-
-    result = runtime.execute_in_worktree(
-        'dgm-sandbox-mission_timeout',
-        ['python', '-m', 'pytest', '-q', 'tests/test_slow.py'],
-    )
-
-    assert result is not None
-    assert result.returncode == 124
-    assert 'timed out' in result.stderr
-    assert runtime.cleanup_sandbox('mission_timeout') is True
-
-
-def test_validation_target_rejects_symlinks_outside_tests_root(tmp_path):
-    repo = _repository(tmp_path / 'repo')
-    tests = repo / 'tests'
-    tests.mkdir()
-    outside = tmp_path / 'outside.py'
-    outside.write_text('def test_escape():\n    assert True\n', encoding='utf-8')
-    link = tests / 'test_escape.py'
-    try:
-        link.symlink_to(outside)
-    except OSError:
-        pytest.skip('Symlink creation is not permitted on this Windows configuration.')
-
-    runtime = WorktreeRuntime(tmp_path / 'worktrees', repo_path=repo)
-    assert runtime._safe_test_target(repo, 'tests/test_escape.py') is False
 
 
 def test_cleanup_preserves_ignored_worktree_data_for_recovery(tmp_path):
@@ -187,18 +116,10 @@ def test_cleanup_preserves_ignored_worktree_data_for_recovery(tmp_path):
 
 
 def test_validation_runner_does_not_inherit_secret_environment(tmp_path, monkeypatch):
+    # The worktree path executes nothing, so no environment can leak into
+    # project code through it; env isolation itself is proven against the
+    # isolated-copy runner.
     repo = _repository(tmp_path / "repo")
-    tests = repo / "tests"
-    tests.mkdir()
-    (tests / "test_environment.py").write_text(
-        """import os
-def test_secret_not_inherited():
-    assert 'DGM_TEST_SECRET' not in os.environ
-""",
-        encoding="utf-8",
-    )
-    _git(repo, "add", "tests")
-    _git(repo, "commit", "-m", "add validation environment test")
     monkeypatch.setenv("DGM_TEST_SECRET", "must-not-leak-to-validation")
     runtime = WorktreeRuntime(tmp_path / "worktrees", repo_path=repo)
     sandbox = runtime.create_sandbox("mission_env")
@@ -209,7 +130,5 @@ def test_secret_not_inherited():
         ["python", "-m", "pytest", "-q", "tests/test_environment.py"],
     )
 
-    assert result is not None
-    assert result.returncode == 0
-    assert "1 passed" in result.stdout
+    assert result is None
     assert runtime.cleanup_sandbox("mission_env") is True

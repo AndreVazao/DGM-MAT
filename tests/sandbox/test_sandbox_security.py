@@ -46,25 +46,19 @@ def test_isolated_runtime_creates_and_removes_registered_worktree(tmp_path):
     assert not sandbox.exists()
 
 
-def test_isolated_runtime_delegates_only_allowlisted_validation(tmp_path):
+def test_isolated_runtime_refuses_git_worktree_test_execution(tmp_path):
     repo = _repo(tmp_path / "repo", with_test=True)
     runtime = IsolatedRuntime(WorktreeRuntime(tmp_path / "worktrees", repo_path=repo))
     sandbox = runtime.create_sandbox("safe_task")
 
-    accepted = runtime.run_safe(
+    result = runtime.run_safe(
         sandbox,
         ["python", "-m", "pytest", "-q", "tests/test_ok.py"],
         "safe_task",
     )
-    rejected = runtime.run_safe(
-        sandbox,
-        ["python", "-c", "print('not allowed')"],
-        "safe_task",
-    )
 
-    assert accepted["status"] == "success"
-    assert accepted["exit_code"] == 0
-    assert rejected["status"] == "rejected"
+    assert result["status"] == "rejected"
+    assert result["error_code"] == "network_isolation_unavailable"
     assert runtime.rollback_sandbox("safe_task") is True
 
 

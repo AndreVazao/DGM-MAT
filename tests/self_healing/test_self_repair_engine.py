@@ -105,3 +105,27 @@ def test_apply_safe_only_lists_successful_actions_as_applied(tmp_path, monkeypat
     assert result["applied"] == [{**action, "status": "passed", "returncode": 0}]
     assert result["planned"] == []
     assert result["failed"] == []
+
+
+def test_self_test_action_is_blocked_without_verified_applied_copy(tmp_path):
+    engine = SelfRepairEngine(tmp_path / "example")
+
+    result = engine._run_safe_action({"id": "SELF-001"})
+
+    assert result["status"] == "blocked"
+    assert result["error_code"] == "isolated_copy_required"
+
+
+def test_self_test_is_not_automatic_without_applied_copy_context(tmp_path):
+    engine = SelfRepairEngine(tmp_path / "DGM-MAT")
+    audit = SimpleNamespace(
+        name="DGM-MAT",
+        origin="https://github.com/AndreVazao/DGM-MAT.git",
+        dirty=False,
+        readme_present=True,
+    )
+
+    action = next(item for item in engine._plan(audit) if item.id == "SELF-001")
+
+    assert action.allowed_automatically is False
+    assert "APPLIED isolated copy" in action.description
