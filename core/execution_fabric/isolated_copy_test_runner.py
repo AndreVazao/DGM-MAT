@@ -198,6 +198,8 @@ class IsolatedCopyTestRunner:
             or identity.get("inode") != copy_stat.st_ino
         ):
             raise IsolatedCopyRunnerError("copy_directory_identity_mismatch")
+        if manifest.get("approval_consumed") is not True or not isinstance(manifest.get("approval_id"), str):
+            raise IsolatedCopyRunnerError("applied_approval_proof_missing")
         try:
             evidence.relative_to(source)
             raise IsolatedCopyRunnerError("evidence_inside_original_checkout")
@@ -240,6 +242,37 @@ class IsolatedCopyTestRunner:
             ):
                 raise IsolatedCopyRunnerError("manifest_file_path_invalid")
             normalized[relative] = digest
+        file_records = manifest.get("files")
+        if not isinstance(file_records, dict) or set(file_records) != set(normalized):
+            raise IsolatedCopyRunnerError("applied_file_records_mismatch")
+        backup_root = evidence / "backup"
+        if backup_root.is_symlink() or not backup_root.is_dir():
+            raise IsolatedCopyRunnerError("complete_backup_missing")
+        backup_paths: set[str] = set()
+        for directory, dirnames, filenames in os.walk(backup_root, followlinks=False):
+            base = Path(directory)
+            if any((base / name).is_symlink() for name in dirnames + filenames):
+                raise IsolatedCopyRunnerError("backup_contains_symlink")
+            backup_paths.update((base / name).relative_to(backup_root).as_posix() for name in filenames)
+        if backup_paths != set(normalized):
+            raise IsolatedCopyRunnerError("backup_file_set_mismatch")
+        for relative, expected_after in normalized.items():
+            record = file_records.get(relative)
+            if not isinstance(record, dict) or record.get("backup_complete") is not True:
+                raise IsolatedCopyRunnerError("backup_incomplete")
+            before_sha = record.get("before_sha256")
+            if (
+                not isinstance(before_sha, str) or not SHA.fullmatch(before_sha)
+                or record.get("after_sha256") != expected_after
+                or record.get("backup") != "backup/" + relative
+            ):
+                raise IsolatedCopyRunnerError("applied_file_record_invalid")
+            backup_file = _regular_file(evidence, "backup/" + relative)
+            source_file = _regular_file(source, relative)
+            if _sha(backup_file.read_bytes()) != before_sha:
+                raise IsolatedCopyRunnerError("backup_sha256_mismatch")
+            if _sha(source_file.read_bytes()) != before_sha:
+                raise IsolatedCopyRunnerError("original_checkout_changed")
         actual: set[str] = set()
         for directory, dirnames, filenames in os.walk(copy, followlinks=False):
             base = Path(directory)
