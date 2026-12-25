@@ -549,6 +549,11 @@ class IsolatedCopyTestRunner:
                 "runner_error", proposal_sha, copy_sha, None, selected, None, "", "", False,
                 int((time.monotonic() - started) * 1000), "not_proven", None, "runner_validation_or_io_error",
             )
+        except Exception:
+            result = IsolatedTestRunResult(
+                "runner_error", proposal_sha, copy_sha, None, selected, None, "", "", False,
+                int((time.monotonic() - started) * 1000), "not_proven", None, "runner_unexpected_error",
+            )
         if mountpoint is not None:
             try:
                 mountpoint.rmdir()
