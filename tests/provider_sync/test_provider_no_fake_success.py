@@ -194,3 +194,30 @@ def test_legacy_model_router_never_routes_to_openai_or_cloud():
         not any(candidate.startswith("openai/") for candidate in candidates)
         for candidates in router.routing_table.values()
     )
+
+
+def test_provider_ranker_excludes_registered_paid_cloud_adapters(monkeypatch):
+    from core.provider_mesh import provider_ranker as ranker_module
+
+    class PaidProvider(ProviderBase):
+        def __init__(self):
+            super().__init__("cloud-paid")
+            self.transport_configured = True
+            self.health_metrics.update({"status": "ok", "last_check": 1})
+            self.capabilities.update({"coding": 1.0, "cost_profile": "high"})
+
+        def is_available(self):
+            return True
+
+    registry = ProviderRegistry()
+    provider = PaidProvider()
+    registry._providers[provider.name] = provider
+    monkeypatch.setattr(ranker_module, "provider_registry", registry)
+
+    assert ranker_module.provider_ranker.rank_for_mission("coding") == []
+
+
+def test_base_provider_without_transport_cannot_be_registered():
+    registry = ProviderRegistry()
+    with pytest.raises(ValueError, match="no explicitly configured execution transport"):
+        registry.register("unknown", ProviderBase("unknown"))
