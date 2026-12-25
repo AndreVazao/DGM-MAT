@@ -32,7 +32,7 @@ test-run-result.json é gravado junto do manifesto do applier e liga:
 - stdout e stderr limitados e com redação de padrões de segredo;
 - indicador de truncagem, duração e resultado da prova de isolamento.
 
-O runner não aplica patches, não escreve no checkout original e não faz Git commit, push ou merge. A antiga execução em Git worktree foi desativada em WorktreeRuntime.execute_in_worktree e IsolatedRuntime.run_safe; o adaptador só aceita agora a nova operação run_applied_copy_tests com digests confiáveis do resultado de aplicação.
+O runner não aplica patches, não escreve no checkout original e não faz Git commit, push ou merge. A antiga execução em Git worktree foi desativada em WorktreeRuntime.execute_in_worktree e IsolatedRuntime.run_safe; o adaptador só aceita agora a nova operação run_applied_copy_tests com digests confiáveis do resultado de aplicação. O SELF-001 do SelfRepairEngine também fica bloqueado até receber contexto de uma cópia aplicada verificada.
 
 ## Validação
 
