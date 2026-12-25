@@ -1,4 +1,5 @@
 from __future__ import annotations
+from pathlib import Path
 import hashlib, json
 import pytest
 from fastapi import FastAPI
@@ -364,3 +365,203 @@ def test_http_apply_retry_after_rejection_before_consumption(owner_api, monkeypa
     second = client.post(path, headers=owner)
     assert second.status_code == 200 and second.json()["status"] == "APPLIED"
     assert client.post(path, headers=owner).status_code == 409
+
+
+
+def _seed_recovery_execution(client, owner, monkeypatch, tmp_path, status):
+    import sqlite3
+    _execution_allowlist(monkeypatch, tmp_path)
+    data, confirmed = _prepare_execution(client, owner, monkeypatch)
+    destination = tmp_path / "isolated-copies" / data["proposal_id"]
+    evidence = tmp_path / "patch-evidence" / data["proposal_id"]
+    destination.mkdir()
+    evidence.mkdir()
+    (evidence / "backup" / "src").mkdir(parents=True)
+    (evidence / "backup" / "tests").mkdir(parents=True)
+    source = tmp_path / "repo"
+    before = {
+        "src/module.py": hashlib.sha256((source / "src/module.py").read_bytes()).hexdigest(),
+        "tests/test_module.py": hashlib.sha256((source / "tests/test_module.py").read_bytes()).hexdigest(),
+    }
+    final_bytes = {
+        "src/module.py": b"VALUE = 2\n",
+        "tests/test_module.py": (source / "tests/test_module.py").read_bytes(),
+    }
+    final = {path: hashlib.sha256(raw).hexdigest() for path, raw in final_bytes.items()}
+    for relative in before:
+        (evidence / "backup" / relative).write_bytes((source / relative).read_bytes())
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(final_bytes[relative])
+    files = {
+        relative: {
+            "backup": "backup/" + relative, "before_sha256": before[relative],
+            "after_sha256": final[relative], "mode": 0o600,
+            "backup_complete": True, "applied": relative == "src/module.py",
+        } for relative in before
+    }
+    manifest = {
+        "schema_version": 1, "status": "APPLIED" if status != "APPLYING" else "APPLYING",
+        "approval_id": confirmed["approval_id"], "approval_consumed": True,
+        "proposal_sha256": data["proposal_sha256"], "base_sha256": data["base_sha256"],
+        "context_sha256": data["context_sha256"], "project_id": "project-a",
+        "repository_id": "repo-a", "source_root": str(source),
+        "destination": str(destination),
+        "destination_identity": {"device": destination.stat().st_dev, "inode": destination.stat().st_ino},
+        "files": files, "rollback": {"attempted": False, "verified": None},
+        "final_sha256": final, "changed_files": ["src/module.py"],
+    }
+    (evidence / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    apply_result = {
+        "status": "applied_to_isolated_copy", "approval_id": confirmed["approval_id"],
+        "approval_consumed": True, "destination": str(destination),
+        "evidence_directory": str(evidence), "changed_files": ["src/module.py"],
+        "before_sha256": before, "after_sha256": final,
+        "error_code": None, "rollback_verified": None,
+    }
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    db.execute(
+        "INSERT INTO dgm_owner_patch_executions(proposal_id,status,destination,evidence_directory,apply_result_json,test_result_json) VALUES(?,?,?,?,?,NULL)",
+        (data["proposal_id"], status, str(destination), str(evidence),
+         json.dumps(apply_result) if status in {"TESTING", "TEST_UNAVAILABLE"} else None),
+    )
+    db.commit()
+    db.close()
+    copy_sha = hashlib.sha256(json.dumps(dict(sorted(final.items())), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return data, confirmed, destination, evidence, manifest, apply_result, copy_sha
+
+
+def _fake_copy_loader(copy_sha):
+    def load(self, evidence_directory, test_paths, expected_proposal_sha256,
+             expected_file_sha256, expected_source_root, expected_destination):
+        return (
+            Path(evidence_directory), Path(expected_destination), Path(expected_source_root),
+            expected_proposal_sha256, dict(expected_file_sha256), tuple(test_paths), copy_sha,
+        )
+    return load
+
+
+def test_http_recover_interrupted_applying_from_journal_rolls_back(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, confirmed, destination, evidence, manifest, _, _ = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "APPLYING",
+    )
+    from core.execution_fabric.transactional_isolated_patch_applier import PatchApplyResult
+    monkeypatch.setattr(
+        patch_owner_api.TransactionalIsolatedPatchApplier, "recover_interrupted",
+        staticmethod(lambda path: PatchApplyResult(
+            "recovered_rollback", confirmed["approval_id"], True, str(destination), str(evidence),
+            ("src/module.py",), ExecutionProposal.source_sha256, {}, None, True,
+        )),
+    )
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "ROLLED_BACK"
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "ROLLED_BACK"
+    assert state["apply_result"]["rollback_verified"] is True
+    assert client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner).status_code == 409
+
+
+def test_http_recover_interrupted_applying_without_journal_is_terminal_honest(owner_api, monkeypatch):
+    import sqlite3
+    client, owner, _, _, tmp_path = owner_api
+    _execution_allowlist(monkeypatch, tmp_path)
+    data, confirmed = _prepare_execution(client, owner, monkeypatch)
+    destination = tmp_path / "isolated-copies" / data["proposal_id"]
+    evidence = tmp_path / "patch-evidence" / data["proposal_id"]
+    destination.mkdir()
+    evidence.mkdir()
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    db.execute(
+        "INSERT INTO dgm_owner_patch_executions(proposal_id,status,destination,evidence_directory) VALUES(?,?,?,?)",
+        (data["proposal_id"], "APPLYING", str(destination), str(evidence)),
+    )
+    db.commit()
+    db.close()
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200
+    assert response.json()["status"] == "APPLY_RECOVERY_REQUIRED"
+    assert response.json()["apply_result"]["success"] is False
+
+
+def test_http_recover_testing_with_persisted_runner_result(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, evidence, manifest, _, copy_sha = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "TESTING",
+    )
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    result_path = evidence / "test-run-result.json"
+    runner_result = {
+        "status": "passed", "proposal_sha256": data["proposal_sha256"],
+        "copy_sha256": copy_sha, "post_run_copy_sha256": copy_sha,
+        "test_paths": ["tests/test_module.py"], "exit_code": 0,
+        "stdout": "1 passed", "stderr": "", "output_truncated": False,
+        "duration_ms": 10, "network_isolation": "linux_bwrap_net_pid_mount_namespaces_verified",
+        "result_file": str(result_path), "error_code": None,
+    }
+    result_path.write_text(json.dumps(runner_result), encoding="utf-8")
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "TEST_PASSED"
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "TEST_PASSED"
+    assert state["test_result"]["copy_sha256"] == copy_sha
+
+
+def test_http_recover_testing_without_result_reopens_same_verified_copy(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, _, _, _, copy_sha = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "TESTING",
+    )
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "APPLIED"
+    assert response.json()["reapplied"] is False
+
+
+def test_http_test_unavailable_can_retry_same_copy_without_reapplying(owner_api, monkeypatch):
+    import sqlite3
+    from core.execution_fabric.isolated_copy_test_runner import IsolatedTestRunResult
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, evidence, _, _, copy_sha = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "TEST_UNAVAILABLE",
+    )
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    old_result = {
+        "status": "network_isolation_unavailable", "proposal_sha256": data["proposal_sha256"],
+        "copy_sha256": copy_sha, "post_run_copy_sha256": None,
+        "test_paths": ["tests/test_module.py"], "result_file": str(evidence / "test-run-result.json"),
+        "network_isolation": "not_proven", "error_code": "network_isolation_unavailable",
+    }
+    (evidence / "test-run-result.json").write_text(json.dumps(old_result), encoding="utf-8")
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    db.execute("UPDATE dgm_owner_patch_executions SET test_result_json=? WHERE proposal_id=?",
+               (json.dumps(old_result), data["proposal_id"]))
+    db.commit()
+    db.close()
+    ready = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert ready.status_code == 200 and ready.json()["retry_ready"] is True
+    class AvailableRunner:
+        def __init__(self, **kwargs): pass
+        def _load_copy(self, *args, **kwargs):
+            return _fake_copy_loader(copy_sha)(self, *args, **kwargs)
+        def run(self, evidence_directory, test_paths, **kwargs):
+            assert kwargs["result_filename"] == "test-run-result-retry-1.json"
+            return IsolatedTestRunResult(
+                "passed", data["proposal_sha256"], copy_sha, copy_sha,
+                tuple(test_paths), 0, "1 passed", "", False, 12,
+                "linux_bwrap_net_pid_mount_namespaces_verified",
+                str(Path(evidence_directory) / kwargs["result_filename"]), None,
+            )
+    monkeypatch.setattr(patch_owner_api, "IsolatedCopyTestRunner", AvailableRunner)
+    retried = client.post(
+        f"/operator/patch-proposals/{data['proposal_id']}/tests",
+        headers=owner, json={"test_paths": ["tests/test_module.py"]},
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "TEST_PASSED"
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "TEST_PASSED"
+    assert state["apply_result"]["status"] == "applied_to_isolated_copy"
