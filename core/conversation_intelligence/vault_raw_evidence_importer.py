@@ -593,10 +593,10 @@ class VaultRawEvidenceImporter:
         clauses = ["m.project_id=?"]
         params: list[Any] = [project]
         if provider is not None:
-            clauses.append("lower(m.provider)=?")
+            clauses.append("lower(trim(m.provider))=?")
             params.append(provider.strip().casefold())
         if role is not None:
-            clauses.append("lower(m.author)=?")
+            clauses.append("lower(trim(m.author))=?")
             params.append(role.strip().casefold())
         if source is not None:
             if re.fullmatch(r"[a-fA-F0-9]{8,64}", source):

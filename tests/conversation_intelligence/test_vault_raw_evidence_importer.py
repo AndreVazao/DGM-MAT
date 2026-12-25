@@ -688,3 +688,20 @@ def test_unclassified_queue_rejects_page_and_excerpt_limits(tmp_path):
         importer.list_unclassified(project_id="alpha", offset=100001)
     with pytest.raises(ValueError, match="excerpt_chars"):
         importer.list_unclassified(project_id="alpha", excerpt_chars=501)
+
+
+def test_unclassified_queue_role_filter_trims_author_like_classification(tmp_path):
+    root = tmp_path / "vault"
+    path = root / "projects" / "alpha" / "conversations" / "spaced.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema": "dgm-mat.vault-conversation.v1", "provider": "claude",
+        "conversation_id": "spaced-conversation",
+        "messages": [
+            {"message_id": "spaced", "role": " User ", "content": "spaced author", "sequence": 0},
+            {"message_id": "plain", "role": "user", "content": "plain author", "sequence": 1},
+        ],
+    }), encoding="utf-8")
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    assert importer.list_unclassified(project_id="alpha", role="user")["count"] == 2
