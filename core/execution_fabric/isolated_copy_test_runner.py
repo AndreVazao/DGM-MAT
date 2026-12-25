@@ -20,10 +20,10 @@ MAX_OUTPUT = 32768
 MAX_MANIFEST = 262144
 SHA = re.compile(r"^[0-9a-f]{64}$")
 REDACT = (
-    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*(?:'[^'\r\n]*'|\\\"[^\\\"\r\n]*\\\"|[^\r\n,;]+)"),
+    re.compile(r"""(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\r\n,;]+)"""),
     re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", re.IGNORECASE),
 )
 BOOTSTRAP = r'''
 import os, sys, socket, resource
