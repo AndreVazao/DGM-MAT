@@ -17,12 +17,17 @@ from core.providers.grok.grok_provider import GrokProvider
 from core.providers.deepseek.deepseek_provider import DeepSeekProvider
 from core.providers.qwen.qwen_provider import QwenProvider
 from core.providers.openrouter.openrouter_provider import OpenRouterProvider
+from core.providers.z.z_provider import ZProvider
+from core.providers.poisongpt.poisongpt_provider import PoisonGPTProvider
+from core.providers.local_ai_fabric.open_webui_adapter import OpenWebUIAdapter
+from core.providers.model_router import ModelRouter
 from core.providers.local.ollama_adapter import OllamaProvider
 
 
 PLACEHOLDERS = (
     OpenAIProvider, ChatGPTProvider, ClaudeProvider, GeminiProvider,
     GrokProvider, DeepSeekProvider, QwenProvider, OpenRouterProvider,
+    ZProvider, PoisonGPTProvider,
 )
 
 
@@ -163,3 +168,29 @@ def test_unconfigured_ollama_reports_not_configured_without_network(monkeypatch)
     assert health["status"] == "not_configured"
     assert health["reason"] == "not_configured"
     assert health["provenance"] is None
+
+
+def test_openwebui_never_returns_placeholder_or_claims_model_inventory():
+    adapter = OpenWebUIAdapter()
+    assert adapter.transport_configured is False
+    assert adapter.available is False
+    assert adapter.provenance is None
+    with pytest.raises(ProviderUnavailableError, match="no implemented transport"):
+        adapter.list_models()
+    with pytest.raises(ProviderUnavailableError, match="no implemented transport"):
+        adapter.generate("model", "hello")
+
+
+def test_legacy_model_router_never_routes_to_openai_or_cloud():
+    class EmptyLocalFabric:
+        def discover_local_models(self):
+            return {}
+
+    router = ModelRouter(EmptyLocalFabric())
+    assert router.route_task("coding") is None
+    assert router.route_task("planning") is None
+    assert router.route_task("reasoning") is None
+    assert all(
+        not any(candidate.startswith("openai/") for candidate in candidates)
+        for candidates in router.routing_table.values()
+    )
