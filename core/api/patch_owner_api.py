@@ -104,10 +104,12 @@ def _allowlisted_projects() -> dict[str, dict[str, Any]]:
             raise HTTPException(status_code=503, detail="Host project allowlist entry is incomplete.")
     return projects
 
+# Captured at import: must equal the applier's canonical context exactly,
+# otherwise a confirmed approval can never be consumed by the applier.
+_applier_context_sha256 = TransactionalIsolatedPatchApplier.context_sha256
+
 def _context_sha256(project_id: str, repository_id: str, objective: str, source_hashes: dict[str, str]) -> str:
-    # Must equal TransactionalIsolatedPatchApplier.context_sha256 exactly,
-    # otherwise a confirmed approval can never be consumed by the applier.
-    return TransactionalIsolatedPatchApplier.context_sha256(
+    return _applier_context_sha256(
         project_id=project_id, repository_id=repository_id, source_sha256=source_hashes)
 
 def _audit(db: sqlite3.Connection, proposal_id: str, actor: str, event: str, reason: str = "") -> None:
@@ -368,8 +370,15 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
             if _expire_approval_for_reconfirmation(db, row, principal["subject"]):
                 db.commit()
                 raise HTTPException(status_code=409, detail="The 300-second owner confirmation expired. Confirm the exact hashes again; the old approval was not reused.")
-            if _execution_read(db, proposal_id) is not None:
-                raise HTTPException(status_code=409, detail="An execution attempt already exists; replay/concurrent request refused.")
+            existing_execution = _execution_read(db, proposal_id)
+            if existing_execution is not None:
+                if existing_execution["status"] != "REJECTED":
+                    raise HTTPException(status_code=409, detail="An execution attempt already exists; replay/concurrent request refused.")
+                # Rejected before consumption: the approval is still pending
+                # and no copy/evidence was created, so a corrected retry
+                # (e.g. source base restored) must not be a dead end.
+                db.execute("DELETE FROM dgm_owner_patch_executions WHERE proposal_id=? AND status='REJECTED'", (proposal_id,))
+                _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RETRY_AFTER_REJECTION")
             payload = _verified_payload(row)
             project = projects.get(row["project_id"])
             if not isinstance(project, dict) or project.get("repository_id") != row["repository_id"]:
@@ -399,9 +408,19 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
         )
         result_data = asdict(result)
     except Exception as exc:
+        # Unexpected applier failure: consumption state is unknown here;
+        # read it back instead of claiming the approval was not consumed.
+        consumed: bool | None = None
+        try:
+            with _connect_read_only() as db:
+                state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
+            if state is not None:
+                consumed = state["status"] == "CONSUMED"
+        except Exception:
+            consumed = None
         result_data = {
-            "status": "runner_unavailable", "approval_id": row["approval_id"],
-            "approval_consumed": False, "destination": str(destination),
+            "status": "apply_unexpected_error", "approval_id": row["approval_id"],
+            "approval_consumed": consumed, "destination": str(destination),
             "evidence_directory": str(evidence), "changed_files": [],
             "before_sha256": {}, "after_sha256": {},
             "error_code": type(exc).__name__, "rollback_verified": None,
@@ -520,7 +539,10 @@ def get_patch_execution(proposal_id: str, request: Request):
     try:
         with _connect_read_only() as db:
             row = _owned_proposal(db, proposal_id, principal["subject"])
-            execution = _execution_read(db, proposal_id)
+            try:
+                execution = _execution_read(db, proposal_id)
+            except sqlite3.Error:
+                execution = None  # ledger predates the executions table
     except HTTPException:
         raise
     except sqlite3.Error:
