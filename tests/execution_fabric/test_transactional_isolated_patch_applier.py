@@ -305,3 +305,32 @@ def test_hard_interruption_leaves_durable_journal_for_explicit_recovery(tmp_path
     assert {path: (source / path).read_bytes() for path in original} == original
     manifest_after = json.loads((tmp_path / "evidence/manifest.json").read_text(encoding="utf-8"))
     assert manifest_after["status"] == "ROLLED_BACK"
+
+
+
+def test_context_file_not_touched_by_diff_is_still_copied_and_verified(tmp_path):
+    source, proposal, store, old_approval, allowlist = setup(tmp_path)
+    proposal["diff"] = proposal["diff"].split("diff --git a/src/b.txt", 1)[0]
+    proposal["proposal_sha256"] = digest(proposal["diff"].encode())
+    context = TransactionalIsolatedPatchApplier.context_sha256(
+        project_id=PROJECT,
+        repository_id=REPOSITORY,
+        source_sha256=proposal["source_sha256"],
+    )
+    approval = store.create(
+        principal=OPERATOR,
+        proposal_sha256=proposal["proposal_sha256"],
+        base_sha256=proposal["base_sha256"],
+        context_sha256=context,
+        project_id=PROJECT,
+        repository_identity=REPOSITORY,
+        expires_in_seconds=300,
+    )
+
+    result = apply(tmp_path, source, proposal, store, approval, allowlist)
+
+    assert result.status == "applied_to_isolated_copy"
+    assert result.changed_files == ("src/a.txt",)
+    assert (tmp_path / "isolated-copy/src/a.txt").read_bytes() == b"alpha=2\nkeep-a\n"
+    assert (tmp_path / "isolated-copy/src/b.txt").read_bytes() == b"beta=1\nkeep-b\n"
+    assert result.after_sha256["src/b.txt"] == result.before_sha256["src/b.txt"]
