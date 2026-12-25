@@ -49,6 +49,12 @@ def provider_freshness(
     record["reported_available"] = reported_available
     record["reported_healthy"] = reported_healthy
     record["reported_status"] = reported_status
+    # Exact adapter reason and provenance are descriptive evidence; freshness
+    # filtering must preserve them without upgrading availability.
+    if "availability_reason" not in record:
+        record["availability_reason"] = "not_observed" if freshness_status == "unobserved" else None
+    if not isinstance(record.get("provenance"), dict):
+        record["provenance"] = None
     record["available"] = reported_available and freshness_status == "fresh"
     record["healthy"] = reported_healthy and freshness_status == "fresh"
     record["freshness_status"] = freshness_status
