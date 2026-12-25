@@ -242,47 +242,12 @@ class WorktreeRuntime:
         branch_name: str,
         command: Sequence[str],
     ) -> subprocess.CompletedProcess[str] | None:
-        """Run only a fixed validation command in a verified worktree."""
-        try:
-            target = self._target_for(branch_name)
-            if not self._verify_worktree(target):
-                return None
-            if isinstance(command, (str, bytes)) or not isinstance(command, (list, tuple)):
-                raise ValueError("Commands must be an argument list from the validation catalogue.")
-            argv = list(command)
-            if (
-                len(argv) == 5
-                and argv[:4] == ["python", "-m", "pytest", "-q"]
-                and isinstance(argv[4], str)
-                and argv[4].startswith("tests/")
-                and not Path(argv[4]).is_absolute()
-                and ".." not in Path(argv[4]).parts
-                and self._safe_test_target(target, argv[4])
-            ):
-                pass
-            else:
-                raise ValueError("Command is not present in the bounded validation catalogue.")
-            # Validation code must not inherit provider/API credentials from the
-            # DGM-MAT process. Keep only OS/runtime variables required to launch
-            # the pinned interpreter and temporary files.
-            safe_environment_names = {
-                "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
-                "PATHEXT", "COMSPEC", "HOME", "USERPROFILE", "APPDATA",
-                "LOCALAPPDATA", "PROGRAMDATA", "CI",
-            }
-            environment = {
-                key: value
-                for key, value in os.environ.items()
-                if key.upper() in safe_environment_names
-            }
-            environment["PYTHONDONTWRITEBYTECODE"] = "1"
-            execution_argv = [
-                resolve_python_executable(), "-m", "pytest", "-q", "-p", "no:cacheprovider", argv[4]
-            ]
-            return self._run_bounded(execution_argv, target, environment)
-        except Exception as exc:
-            dgm_logger.error(f"WorktreeRuntime: Validation command refused or failed: {exc}")
-            return None
+        """Disabled: a Git worktree is not an OS-enforced network sandbox.
+
+        Test execution is permitted only through execute_in_isolated_copy(),
+        which verifies an APPLIED #441 manifest and OS isolation before launch.
+        """
+        return None
 
     def execute_in_isolated_copy(
         self,
