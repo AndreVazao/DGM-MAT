@@ -192,6 +192,7 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
     i = cursor
     previous_old_end = -1
     previous_new_end = -1
+    cumulative_delta = 0
     while i < len(lines):
         match = _HUNK.fullmatch(lines[i])
         if not match:
@@ -204,6 +205,8 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
         new_index = new_start - 1 if new_count else new_start
         if old_index < 0 or old_index < previous_old_end or new_index < 0 or new_index < previous_new_end:
             raise PatchValidationError("overlapping_or_invalid_hunk_order")
+        if new_index != old_index + cumulative_delta:
+            raise PatchValidationError("hunk_coordinate_mismatch")
         i += 1
         old_lines: list[str] = []
         new_lines: list[str] = []
@@ -231,6 +234,7 @@ def _validate_hunk_lines(lines: list[str], cursor: int) -> tuple[list[_Hunk], in
         hunks.append(_Hunk(old_start, old_count, new_start, new_count, tuple(old_lines), tuple(new_lines)))
         previous_old_end = old_index + old_count
         previous_new_end = new_index + new_count
+        cumulative_delta += new_count - old_count
     if not hunks:
         raise PatchValidationError("diff_without_hunks")
     return hunks, i
@@ -604,6 +608,12 @@ class TransactionalIsolatedPatchApplier:
             inject("after_approval_consumed", None)
 
             _safe_new_directory(destination_path)
+            destination_stat = destination_path.stat()
+            manifest["destination_identity"] = {
+                "device": int(destination_stat.st_dev),
+                "inode": int(destination_stat.st_ino),
+            }
+            _write_manifest(evidence_path, manifest)
             backup_root = evidence_path / "backup"
             backup_root.mkdir(mode=0o700)
             _fsync_directory(evidence_path)
@@ -716,7 +726,11 @@ class TransactionalIsolatedPatchApplier:
     @staticmethod
     def _rollback(destination: Path, evidence: Path, manifest: dict[str, Any]) -> bool:
         files = manifest.get("files")
-        if not isinstance(files, dict) or not files:
+        if not isinstance(files, dict) or not files or destination.is_symlink() or not destination.is_dir():
+            return False
+        identity = manifest.get("destination_identity")
+        current_stat = destination.stat()
+        if not isinstance(identity, dict) or identity.get("device") != current_stat.st_dev or identity.get("inode") != current_stat.st_ino:
             return False
         verified = True
         for relative, item in files.items():
@@ -731,6 +745,11 @@ class TransactionalIsolatedPatchApplier:
                     return False
                 raw = backup.read_bytes()
                 if _sha(raw) != item.get("before_sha256"):
+                    return False
+                current_raw = target.read_bytes()
+                if _sha(current_raw) not in {item.get("before_sha256"), item.get("after_sha256")}:
+                    return False
+                if stat.S_IMODE(target.stat().st_mode) != int(item.get("mode", 0o600)):
                     return False
                 _atomic_replace(target, raw, int(item.get("mode", 0o600)))
                 if _sha(target.read_bytes()) != item.get("before_sha256"):
@@ -758,6 +777,8 @@ class TransactionalIsolatedPatchApplier:
             raise PatchCopyError("transaction_not_recoverable")
         destination = Path(manifest["destination"])
         source = Path(manifest["source_root"])
+        if source.is_symlink() or destination.is_symlink():
+            raise PatchCopyError("recovery_path_symlink")
         try:
             destination.relative_to(source)
             raise PatchCopyError("destination_inside_original_checkout")
