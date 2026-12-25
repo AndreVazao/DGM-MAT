@@ -161,11 +161,31 @@ class IsolatedCopyTestRunner:
             raise IsolatedCopyRunnerError("copy_inside_original_checkout")
         except ValueError:
             pass
+        try:
+            source.relative_to(copy)
+            raise IsolatedCopyRunnerError("original_checkout_inside_copy")
+        except ValueError:
+            pass
+        try:
+            copy.relative_to(evidence)
+            raise IsolatedCopyRunnerError("copy_inside_evidence")
+        except ValueError:
+            pass
+        try:
+            evidence.relative_to(copy)
+            raise IsolatedCopyRunnerError("evidence_inside_copy")
+        except ValueError:
+            pass
         normalized: dict[str, str] = {}
         for relative, digest in hashes.items():
             if not isinstance(relative, str) or not isinstance(digest, str) or not SHA.fullmatch(digest):
                 raise IsolatedCopyRunnerError("manifest_file_hash_invalid")
-            if "\\" in relative or relative.startswith("/") or ".." in PurePosixPath(relative).parts:
+            relative_path = PurePosixPath(relative)
+            if (
+                not relative or "\\" in relative or relative.startswith("/")
+                or relative_path.as_posix() != relative
+                or any(part in {"", ".", ".."} for part in relative_path.parts)
+            ):
                 raise IsolatedCopyRunnerError("manifest_file_path_invalid")
             normalized[relative] = digest
         actual: set[str] = set()
@@ -302,6 +322,14 @@ class IsolatedCopyTestRunner:
     @staticmethod
     def _post_run_sha(copy: Path, hashes: dict[str, str]) -> str | None:
         try:
+            actual: set[str] = set()
+            for directory, dirnames, filenames in os.walk(copy, followlinks=False):
+                base = Path(directory)
+                if any((base / name).is_symlink() for name in dirnames + filenames):
+                    return None
+                actual.update((base / name).relative_to(copy).as_posix() for name in filenames)
+            if actual != set(hashes):
+                return None
             current = {p: _sha(_regular_file(copy, p).read_bytes()) for p in hashes}
         except (OSError, IsolatedCopyRunnerError):
             return None
@@ -348,13 +376,14 @@ class IsolatedCopyTestRunner:
             )
         if evidence is not None:
             try:
-                path = self._persist(evidence, result)
+                path = str(evidence / "test-run-result.json")
                 result = IsolatedTestRunResult(
                     result.status, result.proposal_sha256, result.copy_sha256,
                     result.post_run_copy_sha256, result.test_paths, result.exit_code,
                     result.stdout, result.stderr, result.output_truncated,
                     result.duration_ms, result.network_isolation, path, result.error_code,
                 )
+                self._persist(evidence, result)
             except (OSError, IsolatedCopyRunnerError):
                 result = IsolatedTestRunResult(
                     result.status, result.proposal_sha256, result.copy_sha256,
