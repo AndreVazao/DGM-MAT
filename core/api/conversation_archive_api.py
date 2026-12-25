@@ -176,3 +176,42 @@ def search_classified_vault_evidence(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail="Local Vault classification search is unavailable.") from exc
+
+
+class OperatorTranscriptRawImportRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=4096)
+    project_id: str = Field(min_length=2, max_length=128)
+    provider: str = Field(pattern=r"^(grok|gemini|claude|deepseek|qwen|other)$")
+    conversation_id: str | None = Field(default=None, max_length=500)
+    title: str | None = Field(default=None, max_length=500)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.post("/transcripts/raw-import")
+def import_operator_selected_transcript(payload: OperatorTranscriptRawImportRequest, request: Request):
+    """Import one explicitly selected local AI transcript as raw, unclassified evidence."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.operator_transcript_raw_importer import (
+        OperatorTranscriptRawImporter,
+        TranscriptProjectConflict,
+    )
+    try:
+        return OperatorTranscriptRawImporter().import_file(
+            source_path=payload.source_path,
+            project_id=payload.project_id,
+            provider=payload.provider,
+            conversation_id=payload.conversation_id,
+            title=payload.title,
+            operator_subject=str(request.state.dgm_principal.get("subject") or "operator"),
+        )
+    except TranscriptProjectConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Selected local transcript is unavailable.") from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local transcript or Vault storage operation failed.") from exc
