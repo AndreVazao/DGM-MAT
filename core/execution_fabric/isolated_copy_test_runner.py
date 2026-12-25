@@ -580,6 +580,9 @@ class IsolatedCopyTestRunner:
                 evidence_directory, test_paths, expected_proposal_sha256, expected_file_sha256,
                 expected_source_root, expected_destination,
             )
+            target_result = evidence / result_filename
+            if target_result.exists() or target_result.is_symlink():
+                raise IsolatedCopyRunnerError("test_result_already_exists")
             if sys.platform != "linux":
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             bwrap = self._trusted_bwrap()
