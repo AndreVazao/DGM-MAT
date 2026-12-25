@@ -1,6 +1,8 @@
 """Local OPERATOR API for durable read-only patch proposals and exact-hash owner approval."""
 from __future__ import annotations
 import hashlib, json, os, sqlite3, uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from fastapi import APIRouter, HTTPException, Request
@@ -8,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.development.patch_proposal import PatchProposalBlocked, ReadOnlyPatchProposalEngine
 from core.execution_fabric.content_addressed_approval_store import ContentAddressedApprovalStore, PatchApprovalAuthorizationError, PatchApprovalError, PatchApprovalStateError
 from core.execution_fabric.transactional_isolated_patch_applier import TransactionalIsolatedPatchApplier
+from core.execution_fabric.isolated_copy_test_runner import IsolatedCopyTestRunner
 
 router = APIRouter(prefix="/operator/patch-proposals", tags=["operator-patch-proposals"])
 
@@ -16,6 +19,10 @@ class ProposalCreate(BaseModel):
     repository_id: str = Field(min_length=1, max_length=100)
     objective: str = Field(min_length=1, max_length=2000)
     allowed_paths: list[str] = Field(min_length=1, max_length=10)
+    model_config = ConfigDict(extra="forbid")
+
+class PatchTestsRequest(BaseModel):
+    test_paths: list[str] = Field(min_length=1, max_length=12)
     model_config = ConfigDict(extra="forbid")
 
 class OwnerConfirmation(BaseModel):
@@ -70,6 +77,17 @@ def _initialize() -> None:
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_binding
                 ON dgm_owner_patch_proposals(operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_events ON dgm_owner_patch_proposal_events(proposal_id, event_id)")
+            db.execute("""CREATE TABLE IF NOT EXISTS dgm_owner_patch_executions (
+                proposal_id TEXT PRIMARY KEY REFERENCES dgm_owner_patch_proposals(proposal_id),
+                status TEXT NOT NULL,
+                destination TEXT,
+                evidence_directory TEXT,
+                apply_result_json TEXT,
+                test_result_json TEXT,
+                created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_execution_status ON dgm_owner_patch_executions(status, updated_at_utc)")
+
     except (OSError, sqlite3.Error, RuntimeError):
         raise HTTPException(status_code=503, detail="Proposal ledger unavailable; no operation was confirmed.") from None
 
@@ -86,10 +104,12 @@ def _allowlisted_projects() -> dict[str, dict[str, Any]]:
             raise HTTPException(status_code=503, detail="Host project allowlist entry is incomplete.")
     return projects
 
+# Captured at import: must equal the applier's canonical context exactly,
+# otherwise a confirmed approval can never be consumed by the applier.
+_applier_context_sha256 = TransactionalIsolatedPatchApplier.context_sha256
+
 def _context_sha256(project_id: str, repository_id: str, objective: str, source_hashes: dict[str, str]) -> str:
-    # Must equal TransactionalIsolatedPatchApplier.context_sha256 exactly,
-    # otherwise a confirmed approval can never be consumed by the applier.
-    return TransactionalIsolatedPatchApplier.context_sha256(
+    return _applier_context_sha256(
         project_id=project_id, repository_id=repository_id, source_sha256=source_hashes)
 
 def _audit(db: sqlite3.Connection, proposal_id: str, actor: str, event: str, reason: str = "") -> None:
@@ -200,13 +220,23 @@ def get_patch_proposal(proposal_id: str, request: Request):
         with _connect_read_only() as db:
             row = _owned_proposal(db, proposal_id, principal["subject"])
             events = db.execute("SELECT actor_id,event_type,occurred_at_utc,reason_code FROM dgm_owner_patch_proposal_events WHERE proposal_id=? ORDER BY event_id", (proposal_id,)).fetchall()
+            try:
+                execution = db.execute("SELECT * FROM dgm_owner_patch_executions WHERE proposal_id=?", (proposal_id,)).fetchone()
+            except sqlite3.Error:
+                execution = None
     except HTTPException:
         raise
     except sqlite3.Error:
         raise HTTPException(status_code=404, detail="Proposal not found.") from None
     payload = _verified_payload(row)
     approval_audit = _approval_audit_read_only(row["approval_id"], principal["subject"]) if row["approval_id"] else []
-    return {"proposal_id": row["proposal_id"], "status": row["status"], "proposal_sha256": row["proposal_sha256"], "base_sha256": row["base_sha256"], "context_sha256": row["context_sha256"], "proposal": payload, "approval_id": row["approval_id"], "audit": [dict(event) for event in events], "approval_audit": approval_audit, "applied": False, "execution_started": False}
+    execution_data = dict(execution) if execution is not None else None
+    if execution_data:
+        for key in ("apply_result_json", "test_result_json"):
+            raw = execution_data.pop(key, None)
+            execution_data[key.removesuffix("_json")] = json.loads(raw) if raw else None
+    applied = bool(execution_data and execution_data.get("status") in {"APPLIED", "TESTING", "TEST_PASSED", "TEST_FAILED", "TEST_UNAVAILABLE"})
+    return {"proposal_id": row["proposal_id"], "status": row["status"], "proposal_sha256": row["proposal_sha256"], "base_sha256": row["base_sha256"], "context_sha256": row["context_sha256"], "proposal": payload, "approval_id": row["approval_id"], "audit": [dict(event) for event in events], "approval_audit": approval_audit, "execution": execution_data, "applied": applied, "execution_started": execution_data is not None}
 
 @router.get("/{proposal_id}/audit")
 def get_patch_proposal_audit(proposal_id: str, request: Request):
@@ -259,3 +289,269 @@ def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: R
     except sqlite3.Error:
         raise HTTPException(status_code=503, detail="Proposal confirmation ledger unavailable.") from None
     return {"proposal_id": proposal_id, "status": "CONFIRMED", "approval_id": approval.approval_id, "approval_status": approval.status, "confirmed_hashes": {"proposal_sha256": approval.proposal_sha256, "base_sha256": approval.base_sha256, "context_sha256": approval.context_sha256}, "applied": False, "execution_started": False}
+
+
+def _strict_allowlisted_directory(value: str) -> Path:
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    cursor = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("symlink_component")
+    return raw.resolve(strict=True)
+
+
+def _execution_roots(project: dict[str, Any], source_root: str) -> tuple[Path, Path]:
+    destination_value = project.get("destination_root")
+    evidence_value = project.get("evidence_root")
+    if not isinstance(destination_value, str) or not isinstance(evidence_value, str):
+        raise HTTPException(status_code=503, detail="Destination/evidence roots are not configured in the host allowlist.")
+    try:
+        destination_root = _strict_allowlisted_directory(destination_value)
+        evidence_root = _strict_allowlisted_directory(evidence_value)
+        source = _strict_allowlisted_directory(source_root)
+        if not destination_root.is_dir() or not evidence_root.is_dir() or not source.is_dir():
+            raise ValueError("not_directory")
+        if destination_root == evidence_root or destination_root in evidence_root.parents or evidence_root in destination_root.parents:
+            raise ValueError("roots_overlap")
+        if destination_root == source or destination_root in source.parents or source in destination_root.parents:
+            raise ValueError("destination_overlaps_source")
+        if evidence_root == source or evidence_root in source.parents or source in evidence_root.parents:
+            raise ValueError("evidence_overlaps_source")
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=503, detail="Host destination/evidence roots are invalid, overlapping or unavailable.") from None
+    return destination_root, evidence_root
+
+
+def _execution_read(db: sqlite3.Connection, proposal_id: str):
+    return db.execute("SELECT * FROM dgm_owner_patch_executions WHERE proposal_id=?", (proposal_id,)).fetchone()
+
+
+def _expire_approval_for_reconfirmation(db: sqlite3.Connection, row, actor: str) -> bool:
+    approval_id = row["approval_id"]
+    if not approval_id:
+        return False
+    approval = db.execute("SELECT status,expires_at_utc,operator_id FROM patch_approvals WHERE approval_id=?", (approval_id,)).fetchone()
+    if approval is None or approval["operator_id"] != actor:
+        return False
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    expired = approval["status"] == "EXPIRED" or (
+        approval["status"] == "PENDING" and approval["expires_at_utc"] <= now
+    )
+    if not expired:
+        return False
+    if approval["status"] == "PENDING":
+        db.execute("UPDATE patch_approvals SET status='EXPIRED' WHERE approval_id=? AND status='PENDING'", (approval_id,))
+        db.execute(
+            "INSERT INTO patch_approval_events(approval_id,event_type,actor_id,occurred_at_utc,reason_code) VALUES(?,?,?,?,?)",
+            (approval_id, "EXPIRED", actor, now, "expired_before_apply"),
+        )
+    db.execute(
+        "UPDATE dgm_owner_patch_proposals SET status='PROPOSED',approval_id=NULL,confirmed_at_utc=NULL WHERE proposal_id=? AND status='CONFIRMED'",
+        (row["proposal_id"],),
+    )
+    _audit(db, row["proposal_id"], actor, "APPROVAL_EXPIRED_RECONFIRM_REQUIRED", "new_owner_confirmation_required")
+    return True
+
+
+@router.post("/{proposal_id}/apply")
+def apply_confirmed_patch(proposal_id: str, request: Request):
+    principal = _operator(request)
+    projects = _allowlisted_projects()
+    _initialize()
+    try:
+        with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            if row["status"] != "CONFIRMED" or not row["approval_id"]:
+                raise HTTPException(status_code=409, detail="A current owner confirmation is required before applying.")
+            if _expire_approval_for_reconfirmation(db, row, principal["subject"]):
+                db.commit()
+                raise HTTPException(status_code=409, detail="The 300-second owner confirmation expired. Confirm the exact hashes again; the old approval was not reused.")
+            existing_execution = _execution_read(db, proposal_id)
+            if existing_execution is not None:
+                if existing_execution["status"] != "REJECTED":
+                    raise HTTPException(status_code=409, detail="An execution attempt already exists; replay/concurrent request refused.")
+                # Rejected before consumption: the approval is still pending
+                # and no copy/evidence was created, so a corrected retry
+                # (e.g. source base restored) must not be a dead end.
+                db.execute("DELETE FROM dgm_owner_patch_executions WHERE proposal_id=? AND status='REJECTED'", (proposal_id,))
+                _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RETRY_AFTER_REJECTION")
+            payload = _verified_payload(row)
+            project = projects.get(row["project_id"])
+            if not isinstance(project, dict) or project.get("repository_id") != row["repository_id"]:
+                raise HTTPException(status_code=403, detail="Project/repository is no longer host-allowlisted.")
+            destination_root, evidence_root = _execution_roots(project, project["repo_root"])
+            destination = destination_root / proposal_id
+            evidence = evidence_root / proposal_id
+            if destination.exists() or destination.is_symlink() or evidence.exists() or evidence.is_symlink():
+                raise HTTPException(status_code=409, detail="Destination/evidence already exists; no overwrite is permitted.")
+            db.execute(
+                "INSERT INTO dgm_owner_patch_executions(proposal_id,status,destination,evidence_directory) VALUES(?,?,?,?)",
+                (proposal_id, "APPLYING", str(destination), str(evidence)),
+            )
+            _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_STARTED")
+            db.commit()
+    except HTTPException:
+        raise
+    except (OSError, sqlite3.Error):
+        raise HTTPException(status_code=503, detail="Execution ledger unavailable; application did not start.") from None
+
+    try:
+        result = TransactionalIsolatedPatchApplier().apply(
+            approval_store=_approval_store(), approval_id=row["approval_id"], principal=principal,
+            proposal=payload, project_id=row["project_id"], repository_id=row["repository_id"],
+            source_root=project["repo_root"], allowed_paths=list(payload["source_sha256"]),
+            project_allowlist=projects, destination=destination, evidence_directory=evidence,
+        )
+        result_data = asdict(result)
+    except Exception as exc:
+        # Unexpected applier failure: consumption state is unknown here;
+        # read it back instead of claiming the approval was not consumed.
+        consumed: bool | None = None
+        try:
+            with _connect_read_only() as db:
+                state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
+            if state is not None:
+                consumed = state["status"] == "CONSUMED"
+        except Exception:
+            consumed = None
+        result_data = {
+            "status": "apply_unexpected_error", "approval_id": row["approval_id"],
+            "approval_consumed": consumed, "destination": str(destination),
+            "evidence_directory": str(evidence), "changed_files": [],
+            "before_sha256": {}, "after_sha256": {},
+            "error_code": type(exc).__name__, "rollback_verified": None,
+        }
+    status = result_data.get("status")
+    if status == "applied_to_isolated_copy":
+        execution_status = "APPLIED"
+    elif result_data.get("rollback_verified") is True:
+        execution_status = "ROLLED_BACK"
+    elif result_data.get("rollback_verified") is False:
+        execution_status = "ROLLBACK_FAILED"
+    elif status == "approval_consumed_interrupted_recovery_required":
+        execution_status = "RECOVERY_REQUIRED"
+    elif status == "rejected_before_consumption":
+        execution_status = "REJECTED"
+    else:
+        execution_status = "APPLY_FAILED"
+    try:
+        with _connect() as db:
+            db.execute(
+                "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING'",
+                (execution_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
+            )
+            _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_" + execution_status, str(result_data.get("error_code") or ""))
+            approval_state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
+            if status == "rejected_before_consumption" and approval_state is not None and approval_state["status"] == "EXPIRED":
+                db.execute("DELETE FROM dgm_owner_patch_executions WHERE proposal_id=? AND status='REJECTED'", (proposal_id,))
+                db.execute("UPDATE dgm_owner_patch_proposals SET status='PROPOSED',approval_id=NULL,confirmed_at_utc=NULL WHERE proposal_id=?", (proposal_id,))
+                _audit(db, proposal_id, principal["subject"], "APPROVAL_EXPIRED_RECONFIRM_REQUIRED", "expiry_race")
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Apply result could not be durably recorded; inspect the applier evidence before retrying.")
+    if execution_status == "APPLIED":
+        return {"proposal_id": proposal_id, "status": execution_status, "apply_result": result_data, "tests_started": False}
+    code = 409 if execution_status == "REJECTED" else 503
+    raise HTTPException(status_code=code, detail={"status": execution_status, "apply_result": result_data})
+
+
+@router.post("/{proposal_id}/tests")
+def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request):
+    principal = _operator(request)
+    projects = _allowlisted_projects()
+    _initialize()
+    try:
+        with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            project = projects.get(row["project_id"])
+            if not isinstance(project, dict) or project.get("repository_id") != row["repository_id"]:
+                raise HTTPException(status_code=403, detail="Project/repository is no longer host-allowlisted.")
+            allowed_tests = project.get("test_files")
+            if not isinstance(allowed_tests, list) or not allowed_tests:
+                raise HTTPException(status_code=503, detail="Test-file allowlist is not configured.")
+            selected = body.test_paths
+            if len(set(selected)) != len(selected) or any(path not in allowed_tests for path in selected):
+                raise HTTPException(status_code=403, detail="Requested tests exceed the host test-file allowlist.")
+            execution = _execution_read(db, proposal_id)
+            if execution is None or execution["status"] != "APPLIED" or not execution["apply_result_json"]:
+                raise HTTPException(status_code=409, detail="Tests require a successfully applied isolated copy.")
+            apply_result = json.loads(execution["apply_result_json"])
+            payload = _verified_payload(row)
+            if any(path not in payload["source_sha256"] for path in selected):
+                raise HTTPException(status_code=403, detail="Every selected test must be part of the verified applied-copy manifest.")
+            changed = db.execute(
+                "UPDATE dgm_owner_patch_executions SET status='TESTING',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLIED' AND test_result_json IS NULL",
+                (proposal_id,),
+            ).rowcount
+            if changed != 1:
+                raise HTTPException(status_code=409, detail="A test run already exists or another request claimed it.")
+            _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_STARTED", ",".join(selected))
+            db.commit()
+    except HTTPException:
+        raise
+    except (OSError, sqlite3.Error):
+        raise HTTPException(status_code=503, detail="Test execution ledger unavailable; tests did not start.") from None
+
+    try:
+        runner = IsolatedCopyTestRunner(timeout_seconds=int(project.get("test_timeout_seconds", 120)))
+        result = runner.run(
+            execution["evidence_directory"], selected,
+            expected_proposal_sha256=row["proposal_sha256"],
+            expected_file_sha256=apply_result["after_sha256"],
+            expected_source_root=project["repo_root"],
+            expected_destination=execution["destination"],
+        )
+        result_data = asdict(result)
+    except Exception as exc:
+        result_data = {
+            "status": "runner_unavailable", "proposal_sha256": row["proposal_sha256"],
+            "copy_sha256": "", "post_run_copy_sha256": None, "test_paths": selected,
+            "exit_code": None, "stdout": "", "stderr": "",
+            "output_truncated": False, "duration_ms": 0,
+            "network_isolation": "not_proven", "result_file": None,
+            "error_code": type(exc).__name__,
+        }
+    if result_data.get("status") == "passed":
+        final_status = "TEST_PASSED"
+    elif result_data.get("status") == "failed":
+        final_status = "TEST_FAILED"
+    else:
+        final_status = "TEST_UNAVAILABLE"
+    try:
+        with _connect() as db:
+            db.execute(
+                "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
+                (final_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
+            )
+            _audit(db, proposal_id, principal["subject"], "PATCH_" + final_status, str(result_data.get("error_code") or ""))
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Test result could not be durably recorded; do not infer success.")
+    return {"proposal_id": proposal_id, "status": final_status, "test_result": result_data}
+
+
+@router.get("/{proposal_id}/execution")
+def get_patch_execution(proposal_id: str, request: Request):
+    principal = _operator(request)
+    try:
+        with _connect_read_only() as db:
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            try:
+                execution = _execution_read(db, proposal_id)
+            except sqlite3.Error:
+                execution = None  # ledger predates the executions table
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=404, detail="Execution not found.") from None
+    if execution is None:
+        return {"proposal_id": proposal_id, "status": "NOT_STARTED", "apply_result": None, "test_result": None}
+    return {
+        "proposal_id": proposal_id, "status": execution["status"],
+        "destination": execution["destination"], "evidence_directory": execution["evidence_directory"],
+        "apply_result": json.loads(execution["apply_result_json"]) if execution["apply_result_json"] else None,
+        "test_result": json.loads(execution["test_result_json"]) if execution["test_result_json"] else None,
+    }
