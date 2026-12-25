@@ -248,8 +248,7 @@ def test_process_tree_and_resource_limits_are_part_of_the_enforced_bootstrap():
 def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_path):
     _, copy, _, _ = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
-    mountpoint = tmp_path / "mountpoint"
-    mountpoint.mkdir()
+    mountpoint = Path("/var/tmp/dgm-prefix-test")
     prefix = runner._sandbox_prefix("/usr/bin/bwrap", copy, tmp_path / "original", mountpoint, 123)
     assert "--clearenv" in prefix
     assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" in prefix
