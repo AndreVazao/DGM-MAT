@@ -32,7 +32,7 @@ class ProviderRegistry:
         if existing is not None and existing is not adapter:
             raise ValueError(f"Provider '{name}' is already registered with a different adapter")
 
-        if getattr(adapter, "transport_configured", None) is False:
+        if getattr(adapter, "transport_configured", False) is not True:
             # Keep disabled adapters out of the executable registry. Their
             # classes remain importable for compatibility and diagnostics.
             raise ValueError(
