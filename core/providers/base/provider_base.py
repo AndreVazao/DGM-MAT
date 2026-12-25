@@ -18,7 +18,7 @@ class ProviderBase:
     def __init__(self, name: str):
         self.name = name
         self.config = {}
-        self.transport_configured = None
+        self.transport_configured = False
         self.availability_reason = "transport_not_configured"
         self.execution_provenance = None
         self.capabilities = {
