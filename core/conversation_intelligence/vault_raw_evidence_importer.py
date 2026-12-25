@@ -614,7 +614,7 @@ class VaultRawEvidenceImporter:
                 join = (
                     "LEFT JOIN raw_message_classifications AS c ON "
                     "c.source_sha256=m.source_sha256 AND c.conversation_id=m.conversation_id "
-                    "AND c.message_id=m.message_id AND c.project_id=m.project_id "
+                    "AND c.message_id=m.message_id "
                 )
                 pending_clause = " AND c.source_sha256 IS NULL"
                 count = db.execute(
