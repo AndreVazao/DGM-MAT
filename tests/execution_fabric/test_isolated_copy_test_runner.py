@@ -1,0 +1,196 @@
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from core.execution_fabric.isolated_copy_test_runner import (
+    IsolatedCopyRunnerError,
+    IsolatedCopyTestRunner,
+    BOOTSTRAP,
+    _safe_test_path,
+)
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_applied_copy(tmp_path: Path):
+    original, copy, evidence = tmp_path / "original", tmp_path / "isolated-copy", tmp_path / "evidence"
+    original.mkdir()
+    copy.mkdir()
+    evidence.mkdir()
+    files = {
+        "tests/test_sample.py": b"def test_ok():\n    assert 2 + 2 == 4\n",
+        "src/module.py": b"VALUE = 42\n",
+    }
+    hashes = {}
+    for relative, raw in files.items():
+        path = copy / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        hashes[relative] = digest(raw)
+    (original / "README.md").write_text("original stays intact\n", encoding="utf-8")
+    manifest = {
+        "schema_version": 1, "status": "APPLIED", "approval_id": "approval-test",
+        "proposal_sha256": "a" * 64, "source_root": str(original),
+        "destination": str(copy), "final_sha256": hashes, "changed_files": ["src/module.py"],
+    }
+    (evidence / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return original, copy, evidence
+
+
+def test_closed_path_catalog_rejects_escape_and_options():
+    assert _safe_test_path("tests/test_sample.py") == "tests/test_sample.py"
+    for value in ("../tests/test_sample.py", "tests/../../secret.py", "/tmp/test.py", "-k"):
+        with pytest.raises(IsolatedCopyRunnerError):
+            _safe_test_path(value)
+
+
+def test_runner_refuses_copy_not_marked_applied(tmp_path):
+    _, _, evidence = make_applied_copy(tmp_path)
+    path = evidence / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["status"] = "APPLYING"
+    path.write_text(json.dumps(manifest))
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    assert result.status == "refused"
+    assert result.error_code == "copy_not_successfully_applied"
+    assert result.exit_code is None
+
+
+def test_runner_rejects_test_file_not_in_manifest(tmp_path):
+    _, _, evidence = make_applied_copy(tmp_path)
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_missing.py"])
+    assert result.status == "refused"
+    assert result.error_code == "test_path_not_in_applied_copy_manifest"
+
+
+def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
+    _, copy, evidence = make_applied_copy(tmp_path)
+    path = copy / "tests/test_sample.py"
+    path.unlink()
+    path.symlink_to(copy / "src/module.py")
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    assert result.status == "refused"
+    assert result.error_code == "copy_contains_symlink"
+
+
+def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch):
+    _, _, evidence = make_applied_copy(tmp_path)
+    monkeypatch.setattr(sys, "platform", "win32")
+    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    assert result.status == "network_isolation_unavailable"
+    assert result.exit_code is None
+    assert result.network_isolation == "not_proven"
+    persisted = json.loads((evidence / "test-run-result.json").read_text())
+    assert persisted["proposal_sha256"] == "a" * 64
+    assert persisted["exit_code"] is None
+
+
+@pytest.mark.parametrize(("exit_code", "expected"), [(0, "passed"), (1, "failed"), (124, "timed_out")])
+def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeypatch, exit_code, expected):
+    _, _, evidence = make_applied_copy(tmp_path)
+    runner = IsolatedCopyTestRunner()
+    monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner, "_probe_network", lambda _: True)
+
+    def fake_capture(command, copy):
+        assert "-m" in command and "pytest" in command
+        assert "tests/test_sample.py" in command
+        assert "--" in command
+        return exit_code, "password=secret-value-123", "test output", True, 17
+
+    monkeypatch.setattr(runner, "_capture", fake_capture)
+    result = runner.run(evidence, ["tests/test_sample.py"])
+    assert result.status == expected
+    assert result.proposal_sha256 == "a" * 64
+    assert result.copy_sha256
+    assert result.exit_code == exit_code
+    assert "[REDACTED]" in result.stdout
+    assert "secret-value-123" not in result.stdout
+    assert result.output_truncated is True
+    assert result.result_file is not None
+
+
+def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, monkeypatch):
+    _, copy, evidence = make_applied_copy(tmp_path)
+    runner = IsolatedCopyTestRunner()
+    monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner, "_probe_network", lambda _: False)
+    result = runner.run(evidence, ["tests/test_sample.py"])
+    assert result.status == "network_isolation_unavailable"
+    assert result.exit_code is None
+    assert result.network_isolation == "not_proven"
+    assert not (copy / "test-run-result.json").exists()
+
+
+def test_process_tree_and_resource_limits_are_part_of_the_enforced_bootstrap():
+    assert "--unshare-pid" in BOOTSTRAP or "RLIMIT_NPROC" in BOOTSTRAP
+    assert "resource.RLIMIT_NPROC" in BOOTSTRAP
+    assert "resource.RLIMIT_CPU" in BOOTSTRAP
+    assert "resource.RLIMIT_FSIZE" in BOOTSTRAP
+
+
+def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_path):
+    _, copy, evidence = make_applied_copy(tmp_path)
+    runner = IsolatedCopyTestRunner()
+    prefix = runner._sandbox_prefix("/usr/bin/bwrap", copy, tmp_path / "original", 123)
+    assert "--clearenv" in prefix
+    assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" in prefix
+    assert "PYTEST_ADDOPTS" in prefix
+    assert "OPENAI_API_KEY" not in prefix
+    assert "GITHUB_TOKEN" not in prefix
+    assert "HTTP_PROXY" not in prefix
+    assert "--unshare-net" in prefix
+    assert "--unshare-pid" in prefix
+    assert "--die-with-parent" in prefix
+
+
+def test_network_bootstrap_rejects_host_namespace_external_interface_and_route():
+    assert 'os.stat("/proc/self/ns/net").st_ino == expected' in BOOTSTRAP
+    assert 'socket.if_nameindex()} - {"lo"}' in BOOTSTRAP
+    assert 'fields[1] == "00000000"' in BOOTSTRAP
+
+
+def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux network namespace required")
+    _, copy, evidence = make_applied_copy(tmp_path)
+    network_test = copy / "tests/test_network_guard.py"
+    network_test.write_text(
+        "import socket\n"
+        "def test_external_socket_denied():\n"
+        "    try:\n"
+        "        socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+        "    except OSError:\n"
+        "        return\n"
+        "    raise AssertionError('external socket unexpectedly succeeded')\n"
+        "def test_dns_denied():\n"
+        "    try:\n"
+        "        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\n"
+        "    except OSError:\n"
+        "        return\n"
+        "    raise AssertionError('DNS unexpectedly succeeded')\n",
+        encoding="utf-8",
+    )
+    manifest_path = evidence / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["final_sha256"]["tests/test_network_guard.py"] = digest(network_test.read_bytes())
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = IsolatedCopyTestRunner(timeout_seconds=20).run(
+        evidence, ["tests/test_network_guard.py"]
+    )
+    if result.status == "network_isolation_unavailable":
+        assert result.exit_code is None
+        return
+    assert result.status == "passed", result.stderr
+
+
+def test_original_checkout_is_never_the_test_copy(tmp_path):
+    original, copy, evidence = make_applied_copy(tmp_path)
+    assert original != copy
+    assert json.loads((evidence / "manifest.json").read_text())["destination"] == str(copy)
+    assert (original / "README.md").read_text(encoding="utf-8") == "original stays intact\n"
