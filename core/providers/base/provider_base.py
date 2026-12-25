@@ -92,6 +92,7 @@ class ProviderBase:
             "timestamp": timestamp,
             "snapshot_observed_at": timestamp,
             "health_observed_at": observed_at,
+            "availability_observed": bool(observed_at) and status in {"ok", "degraded", "error", "unavailable"},
             "installed": True,
             "loaded": True,
             "healthy": bool(observed_at) and status in {"ok", "degraded"},
