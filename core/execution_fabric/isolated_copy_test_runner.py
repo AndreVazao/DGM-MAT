@@ -250,10 +250,14 @@ class IsolatedCopyTestRunner:
             Path("/etc/ssl/private"), Path("/var/lib"), Path("/mnt"),
             Path("/media"), Path("/srv"), Path.home(),
         )
+        mounted_roots: list[Path] = []
         for protected in dict.fromkeys(protected_paths):
+            if any(self._is_relative_to(protected, parent) for parent in mounted_roots):
+                continue
             if protected.exists() and protected.is_dir():
                 command.extend(["--tmpfs", str(protected)])
-        if not any(self._is_relative_to(source, p) for p in (*protected_paths, Path("/tmp"))):
+                mounted_roots.append(protected)
+        if not any(self._is_relative_to(source, p) for p in (*mounted_roots, Path("/tmp"))):
             command.extend(["--tmpfs", str(source)])
         command.extend([
             "--dir", "/tmp/dgm-isolated-copy",
