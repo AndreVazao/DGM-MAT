@@ -1,7 +1,7 @@
-"""Bounded Git worktree lifecycle for isolated development tasks.
+"""Git worktree lifecycle for development tasks; test execution is disabled here.
 
-This is repository isolation, not an OS security sandbox. Validation commands are
-allowlisted; no shell or arbitrary command execution is exposed.
+A Git worktree is repository isolation only, not an OS security sandbox. Test
+execution must use IsolatedCopyTestRunner against an APPLIED plain copy.
 """
 from __future__ import annotations
 
@@ -19,13 +19,8 @@ _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
-
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
-
 class WorktreeRuntime:
-    """Create, validate, test and safely retain isolated Git worktrees."""
+    """Create and safely retain isolated Git worktrees without executing tests."""
 
     def __init__(
         self,
