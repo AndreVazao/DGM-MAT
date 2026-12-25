@@ -26,19 +26,19 @@ def make_applied_copy(tmp_path: Path):
         "tests/test_sample.py": b"def test_ok():\n    assert 2 + 2 == 4\n",
         "src/module.py": b"VALUE = 42\n",
         "tests/test_network_guard.py": (
-            b"import socket\\n"
-            b"def test_external_socket_denied():\\n"
-            b"    try:\\n"
-            b"        socket.create_connection(('1.1.1.1', 53), timeout=1)\\n"
-            b"    except OSError:\\n"
-            b"        return\\n"
-            b"    raise AssertionError('external socket unexpectedly succeeded')\\n"
-            b"def test_dns_denied():\\n"
-            b"    try:\\n"
-            b"        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\\n"
-            b"    except OSError:\\n"
-            b"        return\\n"
-            b"    raise AssertionError('DNS unexpectedly succeeded')\\n"
+            b"import socket\n"
+            b"def test_external_socket_denied():\n"
+            b"    try:\n"
+            b"        socket.create_connection(('1.1.1.1', 53), timeout=1)\n"
+            b"    except OSError:\n"
+            b"        return\n"
+            b"    raise AssertionError('external socket unexpectedly succeeded')\n"
+            b"def test_dns_denied():\n"
+            b"    try:\n"
+            b"        socket.getaddrinfo('dgm-mat-network-probe.invalid', 443)\n"
+            b"    except OSError:\n"
+            b"        return\n"
+            b"    raise AssertionError('DNS unexpectedly succeeded')\n"
         ),
     }
     hashes = {}
@@ -57,6 +57,13 @@ def make_applied_copy(tmp_path: Path):
     return original, copy, evidence, hashes
 
 
+def run(runner, evidence, hashes, paths):
+    return runner.run(
+        evidence, paths, expected_proposal_sha256="a" * 64,
+        expected_file_sha256=hashes,
+    )
+
+
 def test_closed_path_catalog_rejects_escape_and_options():
     assert _safe_test_path("tests/test_sample.py") == "tests/test_sample.py"
     for value in ("../tests/test_sample.py", "tests/../../secret.py", "/tmp/test.py", "-k"):
@@ -70,15 +77,15 @@ def test_runner_refuses_copy_not_marked_applied(tmp_path):
     manifest = json.loads(path.read_text())
     manifest["status"] = "APPLYING"
     path.write_text(json.dumps(manifest))
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
     assert result.status == "refused"
     assert result.error_code == "copy_not_successfully_applied"
     assert result.exit_code is None
 
 
 def test_runner_rejects_test_file_not_in_manifest(tmp_path):
-    _, _, evidence = make_applied_copy(tmp_path)
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_missing.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_missing.py"])
     assert result.status == "refused"
     assert result.error_code == "test_path_not_in_applied_copy_manifest"
 
@@ -88,15 +95,15 @@ def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
     path = copy / "tests/test_sample.py"
     path.unlink()
     path.symlink_to(copy / "src/module.py")
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
     assert result.status == "refused"
     assert result.error_code == "copy_contains_symlink"
 
 
 def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch):
-    _, _, evidence = make_applied_copy(tmp_path)
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
-    result = IsolatedCopyTestRunner().run(evidence, ["tests/test_sample.py"])
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
     assert result.status == "network_isolation_unavailable"
     assert result.exit_code is None
     assert result.network_isolation == "not_proven"
@@ -107,7 +114,7 @@ def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(("exit_code", "expected"), [(0, "passed"), (1, "failed"), (124, "timed_out")])
 def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeypatch, exit_code, expected):
-    _, _, evidence = make_applied_copy(tmp_path)
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: True)
@@ -116,10 +123,11 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
         assert "-m" in command and "pytest" in command
         assert "tests/test_sample.py" in command
         assert "--" in command
+        assert "/tmp/dgm-isolated-copy" in command
         return exit_code, "password=secret-value-123", "test output", True, 17
 
     monkeypatch.setattr(runner, "_capture", fake_capture)
-    result = runner.run(evidence, ["tests/test_sample.py"], expected_proposal_sha256="a" * 64, expected_file_sha256=hashes)
+    result = run(runner, evidence, hashes, ["tests/test_sample.py"])
     assert result.status == expected
     assert result.proposal_sha256 == "a" * 64
     assert result.copy_sha256
@@ -128,14 +136,25 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
     assert "secret-value-123" not in result.stdout
     assert result.output_truncated is True
     assert result.result_file is not None
+    persisted = json.loads(Path(result.result_file).read_text())
+    assert persisted["result_file"] == result.result_file
+
+
+def test_runner_requires_the_trusted_in_memory_apply_hashes(tmp_path):
+    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    altered = dict(hashes)
+    altered["src/module.py"] = "0" * 64
+    result = run(IsolatedCopyTestRunner(), evidence, altered, ["tests/test_sample.py"])
+    assert result.status == "refused"
+    assert result.error_code == "manifest_not_bound_to_apply_result"
 
 
 def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, monkeypatch):
-    _, copy, evidence = make_applied_copy(tmp_path)
+    _, copy, evidence, hashes = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
     monkeypatch.setattr("core.execution_fabric.isolated_copy_test_runner.shutil.which", lambda _: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "_probe_network", lambda _: False)
-    result = runner.run(evidence, ["tests/test_sample.py"])
+    result = run(runner, evidence, hashes, ["tests/test_sample.py"])
     assert result.status == "network_isolation_unavailable"
     assert result.exit_code is None
     assert result.network_isolation == "not_proven"
@@ -143,14 +162,13 @@ def test_linux_network_probe_fails_closed_when_namespace_not_created(tmp_path, m
 
 
 def test_process_tree_and_resource_limits_are_part_of_the_enforced_bootstrap():
-    assert "--unshare-pid" in BOOTSTRAP or "RLIMIT_NPROC" in BOOTSTRAP
     assert "resource.RLIMIT_NPROC" in BOOTSTRAP
     assert "resource.RLIMIT_CPU" in BOOTSTRAP
     assert "resource.RLIMIT_FSIZE" in BOOTSTRAP
 
 
 def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_path):
-    _, copy, evidence = make_applied_copy(tmp_path)
+    _, copy, _, _ = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
     prefix = runner._sandbox_prefix("/usr/bin/bwrap", copy, tmp_path / "original", 123)
     assert "--clearenv" in prefix
@@ -174,11 +192,9 @@ def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux network namespace required")
     _, _, evidence, hashes = make_applied_copy(tmp_path)
-    result = IsolatedCopyTestRunner(timeout_seconds=20).run(
-        evidence,
-        ["tests/test_network_guard.py"],
-        expected_proposal_sha256="a" * 64,
-        expected_file_sha256=hashes,
+    result = run(
+        IsolatedCopyTestRunner(timeout_seconds=20),
+        evidence, hashes, ["tests/test_network_guard.py"],
     )
     if result.status == "network_isolation_unavailable":
         assert result.exit_code is None
@@ -187,7 +203,7 @@ def test_socket_and_dns_are_denied_inside_a_real_network_namespace(tmp_path):
 
 
 def test_original_checkout_is_never_the_test_copy(tmp_path):
-    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, _ = make_applied_copy(tmp_path)
     assert original != copy
     assert json.loads((evidence / "manifest.json").read_text())["destination"] == str(copy)
     assert (original / "README.md").read_text(encoding="utf-8") == "original stays intact\n"
