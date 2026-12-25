@@ -58,7 +58,7 @@ def test_delegation_selects_exact_skill_match_and_assigns_task():
         metadata={"required_skills": ["file-inventory", "project-tree"], "required_permissions": ["reports:write"]},
     )
     tasks.create(task)
-    decision = DelegationEngine(registry, tasks, runtime).delegate(task.task_id)
+    decision = DelegationEngine(registry, tasks, runtime, configuration={"status": "REGISTERED", "registered_agents": ["agent:repository-cartographer"]}).delegate(task.task_id)
     assert decision.agent_id == "agent:repository-cartographer"
     assert set(decision.matched_skills) == {"file-inventory", "project-tree"}
     assert tasks.get(task.task_id).status == TaskStatus.ASSIGNED
