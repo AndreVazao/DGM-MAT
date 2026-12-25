@@ -281,8 +281,8 @@ def _parse_diff(diff: object, allowed: set[str]) -> dict[str, list[_Hunk]]:
         if consumed != len(section):
             raise PatchValidationError("diff_trailing_data")
         parsed[old_path] = hunks
-    if set(parsed) != allowed:
-        raise PatchValidationError("diff_must_cover_exact_proposal_file_set")
+    if not parsed or not set(parsed).issubset(allowed):
+        raise PatchValidationError("diff_must_modify_only_proposal_file_set")
     return parsed
 
 
@@ -518,8 +518,12 @@ class TransactionalIsolatedPatchApplier:
                 path: _apply_hunks(source_bytes[path], hunks)
                 for path, hunks in parsed.items()
             }
-            after = {path: _sha(raw) for path, raw in patched.items()}
-            if any(before[path] == after[path] for path in before):
+            changed_paths = set(patched)
+            after = {
+                path: _sha(patched[path]) if path in patched else before[path]
+                for path in source_bytes
+            }
+            if any(before[path] == after[path] for path in changed_paths):
                 raise PatchValidationError("proposal_contains_noop_file_change")
 
             destination_path = Path(destination).expanduser()
@@ -674,9 +678,9 @@ class TransactionalIsolatedPatchApplier:
 
             manifest["status"] = "APPLIED"
             manifest["final_sha256"] = after
-            manifest["changed_files"] = sorted(patched)
+            manifest["changed_files"] = sorted(changed_paths)
             _write_manifest(evidence_path, manifest)
-            changed = tuple(sorted(patched))
+            changed = tuple(sorted(changed_paths))
             return PatchApplyResult(
                 "applied_to_isolated_copy", approval_id, True,
                 str(destination_path), str(evidence_path), changed,
