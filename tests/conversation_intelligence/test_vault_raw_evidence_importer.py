@@ -482,3 +482,189 @@ def test_classification_batch_is_bounded_and_verified_fact_is_not_a_supported_ki
             "source_sha256": "a" * 64, "conversation_id": "c", "message_id": "m",
             "kind": "verified_fact",
         }])
+
+
+def _multi_message_source(root, project="alpha", name="review.json"):
+    path = root / "projects" / project.replace("/", "-").lower() / "conversations" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": "dgm-mat.vault-conversation.v1",
+        "provider": "claude",
+        "conversation_id": "review-conversation",
+        "messages": [
+            {"message_id": "user-1", "role": "user", "content": "The user explicitly requests the first change.", "sequence": 0},
+            {"message_id": "assistant-1", "role": "assistant", "content": "I propose the second change.", "sequence": 1},
+            {"message_id": "unknown-1", "role": "unknown", "content": "Speaker not known.", "sequence": 2},
+            {"message_id": "user-2", "role": "user", "content": "The operator confirms the final choice.", "sequence": 3},
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def test_unclassified_queue_is_read_only_paginated_and_returns_bounded_provenance(tmp_path):
+    root = tmp_path / "vault"
+    digest = _multi_message_source(root, name="filterable-review.json")
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    before = importer.database_path.read_bytes()
+
+    page = importer.list_unclassified(project_id="alpha", limit=2, offset=0, excerpt_chars=40)
+    next_page = importer.list_unclassified(project_id="alpha", limit=2, offset=2)
+
+    assert page["count"] == 4
+    assert len(page["items"]) == 2
+    assert page["next_offset"] == 2
+    assert next_page["offset"] == 2
+    assert [item["message_id"] for item in page["items"] + next_page["items"]] == [
+        "user-1", "assistant-1", "unknown-1", "user-2",
+    ]
+    assert page["items"][0]["source_sha256"] == digest
+    assert page["items"][0]["source"].endswith("filterable-review.json")
+    assert page["items"][0]["kind"] is None
+    assert page["items"][0]["verified"] is False
+    assert len(page["items"][0]["excerpt"]) <= 41
+    assert page["items"][0]["provenance"]["source_sha256"] == digest
+    assert importer.database_path.read_bytes() == before
+
+
+def test_unclassified_queue_filters_provider_source_and_role_and_isolates_project(tmp_path):
+    root = tmp_path / "vault"
+    _multi_message_source(root, name="wanted-source.json")
+    _multi_message_source(root, project="beta", name="other-source.json")
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    importer.import_project("beta")
+
+    result = importer.list_unclassified(
+        project_id="alpha", provider="CLAUDE", source="wanted-source", role="USER",
+    )
+    assert result["count"] == 2
+    assert {item["role"] for item in result["items"]} == {"user"}
+    assert all(item["project_id"] == "alpha" for item in result["items"])
+    assert importer.list_unclassified(project_id="beta", source="wanted-source")["count"] == 0
+
+
+def test_classification_preview_and_apply_are_explicit_atomic_and_idempotent(tmp_path):
+    from core.conversation_intelligence.unified_project_memory_search import UnifiedProjectMemorySearch
+
+    root = tmp_path / "vault"
+    digest = _multi_message_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    before_raw = importer.database_path.read_bytes()
+    queue = importer.list_unclassified(project_id="alpha")
+    by_message = {item["message_id"]: item["record_id"] for item in queue["items"]}
+    pairs = [
+        {"record_id": by_message["user-1"], "kind": "user_intent"},
+        {"record_id": by_message["assistant-1"], "kind": "ai_proposal"},
+        {"record_id": by_message["user-2"], "kind": "user_decision"},
+    ]
+
+    preview = importer.preview_classification_batch(project_id="alpha", items=pairs)
+    assert preview["status"] == "valid"
+    assert preview["new_classifications"] == 3
+    assert preview["verified_facts_created"] == 0
+    assert preview["read_only"] is True
+    assert importer.database_path.read_bytes() == before_raw
+
+    applied = importer.classify_record_batch(
+        project_id="alpha", items=pairs, operator_subject="operator-42",
+    )
+    assert applied["classified"] == 3
+    assert applied["raw_sources_modified"] == 0
+    assert applied["atomic"] is True
+    assert importer.database_path.read_bytes() != before_raw
+    raw_rows = importer.search(project_id="alpha", query="explicitly requests")
+    assert raw_rows["count"] == 1
+    assert raw_rows["items"][0]["source_sha256"] == digest
+
+    repeat = importer.classify_record_batch(
+        project_id="alpha", items=pairs, operator_subject="operator-42",
+    )
+    assert repeat["classified"] == 0
+    assert repeat["already_classified_idempotent"] == 3
+
+    unified = UnifiedProjectMemorySearch(raw_importer=importer).search(
+        project_id="alpha", query="explicitly requests", limit=10,
+    )
+    assert any(item["kind"] == "user_intent" for item in unified["items"])
+    assert not any(item.get("kind") == "raw_source_evidence" for item in unified["items"])
+    other_project = UnifiedProjectMemorySearch(raw_importer=importer).search(
+        project_id="beta", query="explicitly requests", limit=10,
+    )
+    assert not any(item.get("kind") == "user_intent" for item in other_project["items"])
+
+
+def test_mixed_classification_batch_role_conflict_writes_nothing(tmp_path):
+    root = tmp_path / "vault"
+    _multi_message_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    queue = importer.list_unclassified(project_id="alpha")
+    ids = {item["message_id"]: item["record_id"] for item in queue["items"]}
+    before = importer.database_path.read_bytes()
+
+    with pytest.raises(ValueError, match="Role/kind contradiction"):
+        importer.classify_record_batch(
+            project_id="alpha",
+            items=[
+                {"record_id": ids["user-1"], "kind": "user_intent"},
+                {"record_id": ids["assistant-1"], "kind": "user_decision"},
+            ],
+            operator_subject="operator",
+        )
+    assert importer.database_path.read_bytes() == before
+    assert importer.list_unclassified(project_id="alpha")["count"] == 4
+
+
+def test_classification_preview_rejects_duplicate_wrong_project_and_kind_conflict(tmp_path):
+    root = tmp_path / "vault"
+    _multi_message_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    queue = importer.list_unclassified(project_id="alpha")
+    user_id = next(item["record_id"] for item in queue["items"] if item["message_id"] == "user-1")
+    pair = {"record_id": user_id, "kind": "user_intent"}
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        importer.preview_classification_batch(project_id="alpha", items=[pair, pair])
+    with pytest.raises(LookupError):
+        importer.preview_classification_batch(project_id="beta", items=[pair])
+
+    importer.classify_record_batch(project_id="alpha", items=[pair], operator_subject="operator")
+    with pytest.raises(ValueError, match="different explicit classification"):
+        importer.preview_classification_batch(
+            project_id="alpha", items=[{"record_id": user_id, "kind": "user_decision"}],
+        )
+
+
+def test_classification_batch_rejects_unknown_role_and_verified_fact_before_writes(tmp_path):
+    root = tmp_path / "vault"
+    _multi_message_source(root)
+    importer = VaultRawEvidenceImporter(root)
+    importer.import_project("alpha")
+    queue = importer.list_unclassified(project_id="alpha")
+    ids = {item["message_id"]: item["record_id"] for item in queue["items"]}
+    before = importer.database_path.read_bytes()
+
+    with pytest.raises(ValueError, match="Role/kind contradiction"):
+        importer.preview_classification_batch(
+            project_id="alpha", items=[{"record_id": ids["unknown-1"], "kind": "user_intent"}],
+        )
+    with pytest.raises(ValueError, match="kind"):
+        importer.preview_classification_batch(
+            project_id="alpha", items=[{"record_id": ids["user-1"], "kind": "verified_fact"}],
+        )
+    assert importer.database_path.read_bytes() == before
+
+
+def test_unclassified_queue_rejects_page_and_excerpt_limits(tmp_path):
+    importer = VaultRawEvidenceImporter(tmp_path / "vault")
+    with pytest.raises(ValueError, match="limit"):
+        importer.list_unclassified(project_id="alpha", limit=51)
+    with pytest.raises(ValueError, match="offset"):
+        importer.list_unclassified(project_id="alpha", offset=100001)
+    with pytest.raises(ValueError, match="excerpt_chars"):
+        importer.list_unclassified(project_id="alpha", excerpt_chars=501)
