@@ -13,7 +13,7 @@ index 1111111..2222222 100644
 def setup(tmp_path):
     root=tmp_path/"repo"; (root/"src").mkdir(parents=True)
     file=root/"src"/"example.py"; file.write_text("old = 1\n",encoding="utf-8")
-    return root,file,{"p":{"repo_root":str(root),"files":["src/example.py"]}}
+    return root,file,{"p":{"repository_id":"repo","repo_root":str(root),"files":["src/example.py"]}}
 def make(cfg,response=None):
     def transport(url,model,prompt,timeout):
         assert url=="http://127.0.0.1:11434" and model=="qwen2.5-coder:1.5b"
