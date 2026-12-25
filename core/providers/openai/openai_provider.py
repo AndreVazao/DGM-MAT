@@ -1,34 +1,38 @@
 from typing import List, Dict, Any, Optional
-from core.providers.base.provider_base import ProviderBase
-from core.observability.logger import dgm_logger
+from core.providers.base.provider_base import ProviderBase, ProviderUnavailableError
+import time
 
 class OpenAIProvider(ProviderBase):
+    """Compatibility adapter disabled until a real transport is implemented."""
+
+    UNAVAILABLE_REASON = "transport_not_implemented"
+
     def __init__(self):
         super().__init__("openai")
-        self.update_capabilities(
-            coding=0.9,
-            reasoning=0.95,
-            speed=0.8,
-            context_size=128000,
-            cost_profile="high"
-        )
+        self.capabilities.update({
+            "coding": 0.0, "reasoning": 0.0, "speed": 0.0,
+            "context_size": 0, "cost_profile": "unknown",
+        })
+        self.transport_configured = False
+        self.availability_reason = self.UNAVAILABLE_REASON
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
 
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
-        api_key = self.get_credential("api_key")
-        if not api_key:
-            self.health_metrics["status"] = "unauthorized"
-            return "Error: OpenAI API key missing."
-
-        # In real operation, we'd use the openai python client or httpx
-        dgm_logger.info(f"OpenAIProvider: Sending chat request with {len(messages)} messages.")
-        self.record_latency(2500) # Simulating 2.5s latency
-        return "OpenAI response placeholder"
+        raise ProviderUnavailableError(
+            "OpenAI has no implemented execution transport; no request was sent."
+        )
 
     def check_health(self) -> Dict[str, Any]:
-        api_key = self.get_credential("api_key")
-        if not api_key:
-            self.health_metrics["status"] = "unauthorized"
-        else:
-            self.health_metrics["status"] = "ok"
-
-        return super().check_health()
+        now = time.time()
+        self.health_metrics["last_check_attempt"] = now
+        self.health_metrics["last_check"] = now
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
+        self.availability_reason = self.UNAVAILABLE_REASON
+        return {
+            "provider": self.name, "status": "unavailable", "available": False,
+            "reason": self.availability_reason,
+            "error_code": "TRANSPORT_NOT_IMPLEMENTED",
+            "provenance": None,
+        }

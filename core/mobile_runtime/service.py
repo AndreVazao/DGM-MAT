@@ -558,7 +558,7 @@ class MobileConversationService:
     def governed_chat_status(self) -> dict[str, Any]:
         """Report opt-in governed-chat readiness without sending a chat-completion request."""
         enabled = os.getenv("DGM_MOBILE_GOVERNED_CHAT_ENABLED", "0").strip().casefold() in {"1", "true", "yes", "on"}
-        provider_id = os.getenv("DGM_MOBILE_GOVERNED_PROVIDER", "nvidia_nim").strip() or "nvidia_nim"
+        provider_id = os.getenv("DGM_MOBILE_GOVERNED_PROVIDER", "ollama").strip() or "ollama"
         result = {
             "enabled": enabled,
             "provider_id": provider_id,
@@ -568,6 +568,9 @@ class MobileConversationService:
         }
         if not enabled:
             result["reason"] = "disabled_by_configuration"
+            return result
+        if provider_id != "ollama":
+            result["reason"] = "fallback_policy_free_local_only"
             return result
         try:
             from core.provider_sync.provider_registry import initialize_default_providers, provider_registry
@@ -580,6 +583,7 @@ class MobileConversationService:
 
             # Provider health is an observed fact, not a constructor default.
             # Refresh stale/missing observations only after explicit governed-chat opt-in.
+            health_observation = None
             metrics = getattr(provider, "health_metrics", {})
             last_check = metrics.get("last_check", 0) if isinstance(metrics, dict) else 0
             last_attempt = metrics.get("last_check_attempt", 0) if isinstance(metrics, dict) else 0
@@ -598,14 +602,30 @@ class MobileConversationService:
                 health_check = getattr(provider, "check_health", None)
                 if callable(health_check):
                     try:
-                        health_check()
+                        observation = health_check()
+                        health_observation = observation if isinstance(observation, dict) else None
                     except Exception:
                         # Readiness stays false; the chat request path remains fail-closed.
                         pass
 
             result["available"] = bool(provider.is_available())
+            result["health_provenance"] = (
+                health_observation.get("provenance")
+                if isinstance(health_observation, dict) and isinstance(health_observation.get("provenance"), dict)
+                else None
+            )
+            result["provenance"] = (
+                dict(provider.execution_provenance)
+                if isinstance(getattr(provider, "execution_provenance", None), dict)
+                else None
+            )
             if not result["available"]:
-                result["reason"] = "provider_not_healthy_or_quota_unavailable"
+                result["reason"] = (
+                    health_observation.get("reason")
+                    or health_observation.get("error_code")
+                    or getattr(provider, "availability_reason", None)
+                    or "provider_not_healthy_or_quota_unavailable"
+                )
             else:
                 result["reason"] = "ready"
         except Exception as exc:
@@ -616,7 +636,9 @@ class MobileConversationService:
         """Use only an explicitly enabled, policy-governed free provider for ordinary chat."""
         if os.getenv("DGM_MOBILE_GOVERNED_CHAT_ENABLED", "0").strip().casefold() not in {"1", "true", "yes", "on"}:
             return None
-        provider_id = os.getenv("DGM_MOBILE_GOVERNED_PROVIDER", "nvidia_nim").strip() or "nvidia_nim"
+        provider_id = os.getenv("DGM_MOBILE_GOVERNED_PROVIDER", "ollama").strip() or "ollama"
+        if provider_id != "ollama":
+            return None
         try:
             from core.mobile_runtime.auto_help import _contains_secret
             from core.governance.provider_rate_control import ProviderRateControl
@@ -660,6 +682,13 @@ class MobileConversationService:
             initialize_default_providers()
             provider = provider_registry.get_provider(provider_id)
             if provider is None:
+                return None
+            if (
+                getattr(provider, "transport_configured", False) is not True
+                or getattr(provider, "local_only", False) is not True
+                or provider.config.get("billing_mode") != "local_only"
+                or provider.config.get("cost_verified") is not True
+            ):
                 return None
             if (
                 getattr(provider, "requires_governed_request_id", False) is True

@@ -93,6 +93,8 @@ class OllamaProvider(ProviderBase):
             "keep_alive": 0,
         })
         self.local_only = True
+        self.transport_configured = bool(self.config["configured"])
+        self.availability_reason = "not_checked" if self.transport_configured else "not_configured"
         self._installed_models: list[str] = []
         self.capabilities.update({
             "coding": 0.55,
@@ -336,11 +338,14 @@ class OllamaProvider(ProviderBase):
         self.health_metrics["last_check_attempt"] = now
         if not self.config.get("configured"):
             self._installed_models = []
-            self.health_metrics["status"] = "unknown"
+            self.health_metrics["status"] = "unavailable"
+            self.health_metrics["last_check"] = now
             self.health_metrics["last_error_code"] = "OLLAMA_NOT_CONFIGURED"
+            self.availability_reason = "not_configured"
             return {
                 "provider": self.name, "status": "not_configured", "available": False,
-                "models": [], "error_code": "OLLAMA_NOT_CONFIGURED",
+                "models": [], "error_code": "OLLAMA_NOT_CONFIGURED", "reason": "not_configured",
+                "provenance": None,
             }
         started = time.monotonic()
         try:
@@ -359,6 +364,7 @@ class OllamaProvider(ProviderBase):
             available = selected in self._installed_models
             self.health_metrics["status"] = "ok" if available else "unavailable"
             self.health_metrics["last_error_code"] = None if available else "OLLAMA_MODEL_NOT_FOUND"
+            self.availability_reason = "available" if available else "model_not_installed"
             self.health_metrics["last_check"] = now
             self.health_metrics["error_count"] = 0 if available else self.health_metrics["error_count"] + 1
             latency_ms = (time.monotonic() - started) * 1000
@@ -369,6 +375,7 @@ class OllamaProvider(ProviderBase):
                 "error_code": None if available else "OLLAMA_MODEL_NOT_FOUND",
                 "base_url": self.config["base_url"], "latency_ms": round(latency_ms, 2),
                 "cost_profile": "local_zero_token",
+                "provenance": {"provider": "ollama", "model": selected, "transport": "http", "scope": "loopback_only"},
             }
         except (OllamaError, ValueError) as exc:
             self._installed_models = []
@@ -382,9 +389,11 @@ class OllamaProvider(ProviderBase):
                 else "OLLAMA_UNAVAILABLE"
             )
             self.health_metrics["last_error_code"] = code
+            self.availability_reason = code.casefold()
             return {
                 "provider": self.name, "status": "unavailable", "available": False, "models": [],
-                "model": self.config.get("model"), "error_code": code, "error": str(exc),
+                "model": self.config.get("model"), "error_code": code, "error": str(exc), "reason": self.availability_reason,
+                "provenance": None,
             }
 
     def generate_with_metadata(
@@ -446,6 +455,8 @@ class OllamaProvider(ProviderBase):
             "provider": "ollama", "model": selected, "transport": "http", "scope": "loopback_only",
         }
         self.last_generation_provenance = dict(provenance)
+        self.execution_provenance = dict(provenance)
+        self.availability_reason = "available"
         return {"response": content.strip(), "provenance": provenance}
 
     def generate(self, messages: list[dict[str, str]], **kwargs) -> str:

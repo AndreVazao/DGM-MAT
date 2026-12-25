@@ -245,7 +245,7 @@ def test_provider_registry_requires_explicit_opt_in(monkeypatch):
     monkeypatch.setenv("DGM_FCC_NVIDIA_ENABLED", "1")
     monkeypatch.setattr("core.provider_sync.provider_registry.provider_registry", registry)
     initialize_default_providers()
-    assert registry.get_provider("nvidia_nim") is not None
+    assert registry.get_provider("nvidia_nim") is None
 
 
 def test_governed_provider_service_calls_fcc_only_after_health_and_quota_preflight(tmp_path):

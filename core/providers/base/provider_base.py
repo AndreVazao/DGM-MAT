@@ -6,6 +6,10 @@ from typing import Dict, Any, Optional, List
 from core.realtime.realtime_broadcast import safe_broadcast
 from core.security.vault import credential_vault
 
+class ProviderUnavailableError(RuntimeError):
+    """Raised when an adapter has no verified execution transport."""
+
+
 class ProviderBase:
     """
     Base class for all provider adapters.
@@ -14,6 +18,9 @@ class ProviderBase:
     def __init__(self, name: str):
         self.name = name
         self.config = {}
+        self.transport_configured = False
+        self.availability_reason = "transport_not_configured"
+        self.execution_provenance = None
         self.capabilities = {
             "coding": 0.0,
             "reasoning": 0.0,
@@ -85,6 +92,7 @@ class ProviderBase:
             "timestamp": timestamp,
             "snapshot_observed_at": timestamp,
             "health_observed_at": observed_at,
+            "availability_observed": bool(observed_at) and status in {"ok", "degraded", "error", "unavailable"},
             "installed": True,
             "loaded": True,
             "healthy": bool(observed_at) and status in {"ok", "degraded"},
@@ -94,6 +102,8 @@ class ProviderBase:
             "reported_available": available,
             "freshness_status": "observed" if observed_at else "unobserved",
             "source": "provider_adapter",
+            "availability_reason": self.availability_reason,
+            "provenance": dict(self.execution_provenance) if isinstance(self.execution_provenance, dict) else None,
         }
         # Persist the observation into the same truth store consumed by the cockpit API,
         # not just a transient websocket broadcast.

@@ -11,6 +11,7 @@ from core.providers.base.provider_base import ProviderBase
 class ObservedProvider(ProviderBase):
     def __init__(self, name="provider-a", available=True):
         super().__init__(name)
+        self.transport_configured = True
         self._available = available
         self.health_metrics["last_check"] = 1
         self.health_metrics["status"] = "ok"

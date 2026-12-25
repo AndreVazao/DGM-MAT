@@ -84,3 +84,52 @@ def test_providers_endpoint_success_is_not_provider_health(monkeypatch):
     assert result["provider_subsystem"]["state"] == "empty_registry"
     assert result["provider_subsystem"]["availability_observation_count"] == 0
     assert result["provider_subsystem"]["availability_reported"] is False
+
+
+def test_provider_freshness_preserves_exact_unavailable_reason_and_provenance():
+    record = runtime_api._provider_freshness(
+        {
+            "name": "ollama",
+            "snapshot_observed_at": 100,
+            "health_observed_at": 100,
+            "availability_observed": True,
+            "status": "unavailable",
+            "available": False,
+            "healthy": False,
+            "availability_reason": "model_not_installed",
+            "provenance": None,
+        },
+        now=100,
+    )
+
+    assert record["status"] == "unavailable"
+    assert record["available"] is False
+    assert record["availability_reason"] == "model_not_installed"
+    assert record["provenance"] is None
+
+
+def test_provider_freshness_preserves_verified_loopback_provenance():
+    provenance = {
+        "provider": "ollama",
+        "model": "qwen2.5:1.5b",
+        "transport": "http",
+        "scope": "loopback_only",
+    }
+    record = runtime_api._provider_freshness(
+        {
+            "name": "ollama",
+            "snapshot_observed_at": 100,
+            "health_observed_at": 100,
+            "availability_observed": True,
+            "status": "ok",
+            "available": True,
+            "healthy": True,
+            "availability_reason": "available",
+            "provenance": provenance,
+        },
+        now=100,
+    )
+
+    assert record["available"] is True
+    assert record["provenance"] == provenance
+    assert record["availability_reason"] == "available"

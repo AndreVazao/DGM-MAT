@@ -15,6 +15,7 @@ def test_provider_registry_persistence(tmp_path, monkeypatch):
     class MockProvider(ProviderBase):
         def __init__(self):
             super().__init__("test_p")
+            self.transport_configured = True
             self.config = {"key": "val"}
 
     registry.register("test_p", MockProvider())

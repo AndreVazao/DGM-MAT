@@ -16,10 +16,9 @@ class ProviderRegistry:
     def __init__(self):
         self._providers: Dict[str, ProviderBase] = {}
         self.config_file = "provider_configs.json"
-        self.priority_order = [
-            "ollama", "nvidia_nim", "chatgpt", "grok", "gemini", "deepseek", "qwen", "claude",
-            "poisongpt", "z"
-        ]
+        # Only the local, explicit Ollama adapter participates in default routing.
+        # Remote/cloud providers require a separate future opt-in workflow.
+        self.priority_order = ["ollama"]
 
     def register(self, name: str, adapter: ProviderBase):
         if not name or not isinstance(adapter, ProviderBase):
@@ -32,6 +31,13 @@ class ProviderRegistry:
         existing = self._providers.get(name)
         if existing is not None and existing is not adapter:
             raise ValueError(f"Provider '{name}' is already registered with a different adapter")
+
+        if getattr(adapter, "transport_configured", False) is not True:
+            # Keep disabled adapters out of the executable registry. Their
+            # classes remain importable for compatibility and diagnostics.
+            raise ValueError(
+                f"Provider '{name}' has no explicitly configured execution transport"
+            )
 
         self._providers[name] = adapter
         dgm_logger.info(f"ProviderRegistry: Registered provider '{name}'")
@@ -98,7 +104,7 @@ provider_registry = ProviderRegistry()
 def initialize_default_providers():
     """
     Register trusted local inference explicitly; never import provider code from disk.
-    FCC NVIDIA NIM is opt-in and remains unavailable until its security checks pass.
+    No remote/cloud provider is registered by this default initializer.
     """
     ollama_explicitly_enabled = (
         os.getenv("DGM_OLLAMA_ENABLED", "0").strip() == "1"
@@ -130,8 +136,4 @@ def initialize_default_providers():
                 f"ProviderRegistry: Ollama registration refused ({type(exc).__name__}); "
                 "explicit loopback host/model configuration is required."
             )
-    if os.getenv("DGM_FCC_NVIDIA_ENABLED", "0").strip() == "1":
-        if provider_registry.get_provider("nvidia_nim") is None:
-            from core.providers.remote.fcc_nvidia_provider import FccNvidiaProvider
-            provider_registry.register("nvidia_nim", FccNvidiaProvider())
     provider_registry.load_configs()
