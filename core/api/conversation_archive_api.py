@@ -178,6 +178,102 @@ def search_classified_vault_evidence(
         raise HTTPException(status_code=503, detail="Local Vault classification search is unavailable.") from exc
 
 
+class VaultRawClassificationPair(BaseModel):
+    record_id: str = Field(min_length=8, max_length=1800, pattern=r"^raw1_[A-Za-z0-9_-]+$")
+    kind: str = Field(pattern=r"^(user_intent|ai_proposal|user_decision)$")
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class VaultRawClassificationBatchRequest(BaseModel):
+    project_id: str = Field(min_length=2, max_length=128)
+    items: list[VaultRawClassificationPair] = Field(min_length=1, max_length=100)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("items")
+    @classmethod
+    def validate_unique_record_ids(cls, values: list[VaultRawClassificationPair]) -> list[VaultRawClassificationPair]:
+        identifiers = [item.record_id for item in values]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("Duplicate record_id in classification batch")
+        return values
+
+
+@router.get("/vault/raw-unclassified")
+def list_vault_raw_unclassified(
+    request: Request,
+    project_id: str = Query(..., min_length=2, max_length=128),
+    limit: int = Query(default=25, ge=1, le=50),
+    offset: int = Query(default=0, ge=0, le=100000),
+    provider: str | None = Query(default=None, min_length=1, max_length=100),
+    source: str | None = Query(default=None, min_length=1, max_length=240),
+    role: str | None = Query(default=None, min_length=1, max_length=100),
+    excerpt_chars: int = Query(default=240, ge=40, le=500),
+):
+    """Read-only paginated queue of raw messages awaiting explicit operator classification."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import VaultRawEvidenceImporter
+    try:
+        return VaultRawEvidenceImporter().list_unclassified(
+            project_id=project_id, limit=limit, offset=offset,
+            provider=provider, source=source, role=role, excerpt_chars=excerpt_chars,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault review queue is unavailable.") from exc
+
+
+@router.post("/vault/raw-classification-batches/preview")
+def preview_vault_raw_classification_batch(payload: VaultRawClassificationBatchRequest, request: Request):
+    """Read-only validation of every explicit record_id/kind pair before classification."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import (
+        VaultRawClassificationConflict,
+        VaultRawClassificationNotFound,
+        VaultRawEvidenceImporter,
+    )
+    try:
+        return VaultRawEvidenceImporter().preview_classification_batch(
+            project_id=payload.project_id,
+            items=[item.model_dump() for item in payload.items],
+        )
+    except VaultRawClassificationNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VaultRawClassificationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault classification preview is unavailable.") from exc
+
+
+@router.post("/vault/raw-classification-batches")
+def apply_vault_raw_classification_batch(payload: VaultRawClassificationBatchRequest, request: Request):
+    """Apply one fully preflighted explicit classification batch atomically."""
+    _require_vault_operator(request)
+    from core.conversation_intelligence.vault_raw_evidence_importer import (
+        VaultRawClassificationConflict,
+        VaultRawClassificationNotFound,
+        VaultRawEvidenceImporter,
+    )
+    try:
+        return VaultRawEvidenceImporter().classify_record_batch(
+            project_id=payload.project_id,
+            items=[item.model_dump() for item in payload.items],
+            operator_subject=str(request.state.dgm_principal.get("subject") or "operator"),
+        )
+    except VaultRawClassificationNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except VaultRawClassificationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(status_code=503, detail="Local Vault classification write failed.") from exc
+
+
 class OperatorTranscriptRawImportRequest(BaseModel):
     source_path: str = Field(min_length=1, max_length=4096)
     project_id: str = Field(min_length=2, max_length=128)

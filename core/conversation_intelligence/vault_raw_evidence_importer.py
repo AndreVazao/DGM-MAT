@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -531,6 +532,272 @@ class VaultRawEvidenceImporter:
         }
 
 
+    @staticmethod
+    def _raw_record_id(source_sha256: str, conversation_id: str, message_id: str) -> str:
+        payload = _json([source_sha256, conversation_id, message_id]).encode("utf-8")
+        return "raw1_" + base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _parse_raw_record_id(record_id: str) -> tuple[str, str, str]:
+        if not isinstance(record_id, str) or not record_id.startswith("raw1_") or len(record_id) > 1800:
+            raise ValueError("record_id is invalid")
+        token = record_id[5:]
+        try:
+            padded = token + ("=" * (-len(token) % 4))
+            decoded = base64.b64decode(padded, altchars=b"-_", validate=True)
+            if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != token:
+                raise ValueError("record_id encoding is not canonical")
+            values = json.loads(decoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("record_id is invalid") from exc
+        if (
+            not isinstance(values, list) or len(values) != 3
+            or not isinstance(values[0], str) or not re.fullmatch(r"[a-fA-F0-9]{64}", values[0])
+            or not isinstance(values[1], str) or not values[1] or len(values[1]) > 500
+            or not isinstance(values[2], str) or not values[2] or len(values[2]) > 500
+        ):
+            raise ValueError("record_id is invalid")
+        return values[0].casefold(), values[1], values[2]
+
+    def list_unclassified(
+        self,
+        *,
+        project_id: str,
+        limit: int = 25,
+        offset: int = 0,
+        provider: str | None = None,
+        source: str | None = None,
+        role: str | None = None,
+        excerpt_chars: int = 240,
+    ) -> dict[str, Any]:
+        """Read-only, deterministic page of raw messages not explicitly classified."""
+        project = canonical_project_id(project_id)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be between 1 and 50")
+        if type(offset) is not int or not 0 <= offset <= 100_000:
+            raise ValueError("offset must be between 0 and 100000")
+        if type(excerpt_chars) is not int or not 40 <= excerpt_chars <= 500:
+            raise ValueError("excerpt_chars must be between 40 and 500")
+        for name, value in (("provider", provider), ("role", role)):
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 100):
+                raise ValueError(f"{name} filter is invalid")
+        if source is not None and (
+            not isinstance(source, str) or not re.fullmatch(r"(?:[a-fA-F0-9]{8,64}|.{1,240})", source)
+        ):
+            raise ValueError("source filter must be a SHA-256 prefix or source path fragment")
+        if not self.database_path.is_file():
+            return {
+                "status": "index_unavailable", "project_id": project, "items": [],
+                "count": 0, "limit": limit, "offset": offset, "read_only": True,
+            }
+        clauses = ["m.project_id=?"]
+        params: list[Any] = [project]
+        if provider is not None:
+            clauses.append("lower(trim(m.provider))=?")
+            params.append(provider.strip().casefold())
+        if role is not None:
+            clauses.append("lower(trim(m.author))=?")
+            params.append(role.strip().casefold())
+        if source is not None:
+            if re.fullmatch(r"[a-fA-F0-9]{8,64}", source):
+                clauses.append("lower(m.source_sha256) LIKE ?")
+                params.append(source.casefold() + "%")
+            else:
+                clauses.append("instr(lower(s.archive_relpath), ?) > 0")
+                params.append(source.casefold())
+        where = " AND ".join(clauses)
+        with self._connect(read_only=True) as db:
+            classification_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_message_classifications'"
+            ).fetchone()
+            if classification_table:
+                join = (
+                    "LEFT JOIN raw_message_classifications AS c ON "
+                    "c.source_sha256=m.source_sha256 AND c.conversation_id=m.conversation_id "
+                    "AND c.message_id=m.message_id "
+                )
+                pending_clause = " AND c.source_sha256 IS NULL"
+                count = db.execute(
+                    "SELECT COUNT(*) FROM raw_source_messages AS m "
+                    "JOIN raw_evidence_sources AS s ON s.source_sha256=m.source_sha256 "
+                    + join + "WHERE " + where + pending_clause, tuple(params),
+                ).fetchone()[0]
+                rows = db.execute(
+                    "SELECT m.project_id,m.source_sha256,m.conversation_id,m.message_id,m.sequence,"
+                    "m.provider,m.author,m.message_text,m.timestamp,m.provenance_json,s.archive_relpath "
+                    "FROM raw_source_messages AS m "
+                    "JOIN raw_evidence_sources AS s ON s.source_sha256=m.source_sha256 "
+                    + join + "WHERE " + where + pending_clause
+                    + " ORDER BY m.source_sha256,m.conversation_id,m.sequence,m.message_id LIMIT ? OFFSET ?",
+                    tuple([*params, limit, offset]),
+                ).fetchall()
+            else:
+                count = db.execute(
+                    "SELECT COUNT(*) FROM raw_source_messages AS m "
+                    "JOIN raw_evidence_sources AS s ON s.source_sha256=m.source_sha256 "
+                    "WHERE " + where, tuple(params),
+                ).fetchone()[0]
+                rows = db.execute(
+                    "SELECT m.project_id,m.source_sha256,m.conversation_id,m.message_id,m.sequence,"
+                    "m.provider,m.author,m.message_text,m.timestamp,m.provenance_json,s.archive_relpath "
+                    "FROM raw_source_messages AS m "
+                    "JOIN raw_evidence_sources AS s ON s.source_sha256=m.source_sha256 "
+                    "WHERE " + where
+                    + " ORDER BY m.source_sha256,m.conversation_id,m.sequence,m.message_id LIMIT ? OFFSET ?",
+                    tuple([*params, limit, offset]),
+                ).fetchall()
+        items = []
+        for row in rows:
+            text = row["message_text"]
+            provenance = json.loads(row["provenance_json"])
+            items.append({
+                "record_id": self._raw_record_id(
+                    row["source_sha256"], row["conversation_id"], row["message_id"],
+                ),
+                "project_id": row["project_id"],
+                "source_sha256": row["source_sha256"],
+                "source": row["archive_relpath"],
+                "conversation_id": row["conversation_id"],
+                "message_id": row["message_id"],
+                "sequence": row["sequence"],
+                "provider": row["provider"],
+                "role": row["author"],
+                "excerpt": text[:excerpt_chars] + ("…" if len(text) > excerpt_chars else ""),
+                "message_chars": len(text),
+                "timestamp": row["timestamp"],
+                "provenance": provenance,
+                "kind": None,
+                "verified": False,
+            })
+        return {
+            "status": "ok" if items else "no_results",
+            "project_id": project,
+            "count": count,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": offset + len(items) if offset + len(items) < count else None,
+            "items": items,
+            "read_only": True,
+            "provider_contacted": False,
+        }
+
+    def preview_classification_batch(
+        self,
+        *,
+        project_id: str,
+        items: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Validate every record_id/kind pair without writing or creating schema."""
+        project = canonical_project_id(project_id)
+        allowed_kinds = {"user_intent", "ai_proposal", "user_decision"}
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ValueError("Classification batch must contain between 1 and 100 items")
+        normalized = []
+        seen: set[tuple[str, str, str]] = set()
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"record_id", "kind"}:
+                raise ValueError("Each classification pair must contain only record_id and kind")
+            record_id, kind = item.get("record_id"), item.get("kind")
+            if not isinstance(record_id, str):
+                raise ValueError("record_id is invalid")
+            if kind not in allowed_kinds:
+                raise ValueError("kind must be exactly user_intent, ai_proposal or user_decision")
+            source_sha256, conversation_id, message_id = self._parse_raw_record_id(record_id)
+            identity = (source_sha256, conversation_id, message_id)
+            if identity in seen:
+                raise ValueError("Duplicate raw message in classification batch")
+            seen.add(identity)
+            normalized.append({
+                "record_id": record_id,
+                "source_sha256": source_sha256,
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "kind": kind,
+            })
+        if not self.database_path.is_file():
+            raise VaultRawClassificationNotFound("Raw source record does not exist in this project")
+        prepared = []
+        with self._connect(read_only=True) as db:
+            has_classifications = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_message_classifications'"
+            ).fetchone() is not None
+            for item in normalized:
+                raw = db.execute(
+                    "SELECT m.project_id,m.author,m.provenance_json,m.provider,m.timestamp,m.sequence "
+                    "FROM raw_source_messages AS m JOIN raw_evidence_sources AS s "
+                    "ON s.source_sha256=m.source_sha256 "
+                    "WHERE m.source_sha256=? AND m.conversation_id=? AND m.message_id=?",
+                    (item["source_sha256"], item["conversation_id"], item["message_id"]),
+                ).fetchone()
+                if raw is None or raw["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Raw source message does not exist or is not bound to the requested project"
+                    )
+                role = raw["author"].strip().casefold()
+                expected_role = "assistant" if item["kind"] == "ai_proposal" else "user"
+                if role != expected_role:
+                    raise VaultRawClassificationConflict(
+                        f"Role/kind contradiction: {item['kind']} requires author role {expected_role}; no records were written"
+                    )
+                existing = None
+                if has_classifications:
+                    existing = db.execute(
+                        "SELECT kind,project_id FROM raw_message_classifications WHERE source_sha256=? "
+                        "AND conversation_id=? AND message_id=?",
+                        (item["source_sha256"], item["conversation_id"], item["message_id"]),
+                    ).fetchone()
+                if existing and existing["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Existing classification is not bound to the requested project"
+                    )
+                if existing and existing["kind"] != item["kind"]:
+                    raise VaultRawClassificationConflict(
+                        "Raw message already has a different explicit classification; no records were written"
+                    )
+                prepared.append({
+                    "record_id": item["record_id"],
+                    "kind": item["kind"],
+                    "role": raw["author"],
+                    "provider": raw["provider"],
+                    "sequence": raw["sequence"],
+                    "timestamp": raw["timestamp"],
+                    "already_classified": existing is not None,
+                    "provenance": json.loads(raw["provenance_json"]),
+                })
+        return {
+            "status": "valid",
+            "project_id": project,
+            "requested": len(normalized),
+            "new_classifications": sum(not item["already_classified"] for item in prepared),
+            "already_classified_idempotent": sum(item["already_classified"] for item in prepared),
+            "verified_facts_created": 0,
+            "raw_sources_modified": 0,
+            "read_only": True,
+            "items": prepared,
+        }
+
+    def classify_record_batch(
+        self,
+        *,
+        project_id: str,
+        items: list[dict[str, str]],
+        operator_subject: str,
+    ) -> dict[str, Any]:
+        preview = self.preview_classification_batch(project_id=project_id, items=items)
+        resolved = [
+            {
+                "source_sha256": self._parse_raw_record_id(item["record_id"])[0],
+                "conversation_id": self._parse_raw_record_id(item["record_id"])[1],
+                "message_id": self._parse_raw_record_id(item["record_id"])[2],
+                "kind": item["kind"],
+            }
+            for item in items
+        ]
+        result = self.classify_messages(
+            project_id=project_id, items=resolved, operator_subject=operator_subject,
+        )
+        return {**result, "preflight": preview, "atomic": True}
+
     def classify_messages(
         self,
         *,
@@ -606,10 +873,14 @@ class VaultRawEvidenceImporter:
                 existing = None
                 if classification_table:
                     existing = db.execute(
-                        "SELECT kind FROM raw_message_classifications "
+                        "SELECT kind,project_id FROM raw_message_classifications "
                         "WHERE source_sha256=? AND conversation_id=? AND message_id=?",
                         (item["source_sha256"], item["conversation_id"], item["message_id"]),
                     ).fetchone()
+                if existing and existing["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Existing classification is not bound to the requested project"
+                    )
                 if existing and existing["kind"] != item["kind"]:
                     raise VaultRawClassificationConflict(
                         "Raw message already has a different explicit classification; no records were written"

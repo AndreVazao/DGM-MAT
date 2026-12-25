@@ -216,3 +216,102 @@ def test_classified_search_endpoint_passes_project_kind_and_is_operator_only(mon
             project_id="alpha", kind="user_intent",
         )
     assert getattr(error.value, "status_code", None) == 403
+
+
+def test_raw_review_queue_and_batch_routes_are_operator_only():
+    assert classify_route(
+        "/runtime/conversations/vault/raw-unclassified", ("GET",)
+    ).scope is SecurityScope.OPERATOR
+    assert classify_route(
+        "/runtime/conversations/vault/raw-classification-batches/preview", ("POST",)
+    ).scope is SecurityScope.OPERATOR
+    assert classify_route(
+        "/runtime/conversations/vault/raw-classification-batches", ("POST",)
+    ).scope is SecurityScope.OPERATOR
+
+
+def test_raw_classification_pair_request_rejects_forbidden_kind_duplicates_and_overflow():
+    pair = {"record_id": "raw1_" + "A" * 24, "kind": "user_intent"}
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawClassificationBatchRequest(
+            project_id="alpha", items=[{**pair, "kind": "verified_fact"}],
+        )
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawClassificationBatchRequest(
+            project_id="alpha", items=[pair, pair],
+        )
+    with pytest.raises(Exception):
+        conversation_archive_api.VaultRawClassificationBatchRequest(
+            project_id="alpha", items=[pair] * 101,
+        )
+
+
+def test_raw_unclassified_queue_requires_operator_and_passes_project_filters(monkeypatch):
+    captured = {}
+
+    class FakeImporter:
+        def list_unclassified(self, **kwargs):
+            captured.update(kwargs)
+            return {"status": "ok", "project_id": kwargs["project_id"], "read_only": True}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    result = conversation_archive_api.list_vault_raw_unclassified(
+        _operator_request(), project_id="alpha", limit=10, offset=20,
+        provider="claude", source="abc12345", role="assistant", excerpt_chars=120,
+    )
+    assert captured == {
+        "project_id": "alpha", "limit": 10, "offset": 20,
+        "provider": "claude", "source": "abc12345", "role": "assistant",
+        "excerpt_chars": 120,
+    }
+    assert result["read_only"] is True
+
+    denied = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "read-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.list_vault_raw_unclassified(
+            denied, project_id="alpha",
+        )
+    assert getattr(error.value, "status_code", None) == 403
+
+
+def test_raw_classification_batch_preview_and_apply_require_operator(monkeypatch):
+    payload = conversation_archive_api.VaultRawClassificationBatchRequest(
+        project_id="alpha",
+        items=[{"record_id": "raw1_" + "A" * 24, "kind": "user_intent"}],
+    )
+    denied = SimpleNamespace(state=SimpleNamespace(dgm_principal={
+        "session_id": "read-session", "scopes": ["local-client"],
+    }))
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.preview_vault_raw_classification_batch(payload, denied)
+    assert getattr(error.value, "status_code", None) == 403
+    with pytest.raises(Exception) as error:
+        conversation_archive_api.apply_vault_raw_classification_batch(payload, denied)
+    assert getattr(error.value, "status_code", None) == 403
+
+    captured = {}
+
+    class FakeImporter:
+        def preview_classification_batch(self, **kwargs):
+            captured["preview"] = kwargs
+            return {"status": "valid", "read_only": True}
+
+        def classify_record_batch(self, **kwargs):
+            captured["apply"] = kwargs
+            return {"status": "completed", "atomic": True}
+
+    monkeypatch.setattr(
+        "core.conversation_intelligence.vault_raw_evidence_importer.VaultRawEvidenceImporter",
+        FakeImporter,
+    )
+    preview = conversation_archive_api.preview_vault_raw_classification_batch(payload, _operator_request())
+    applied = conversation_archive_api.apply_vault_raw_classification_batch(payload, _operator_request())
+    assert preview["read_only"] is True
+    assert applied["atomic"] is True
+    assert captured["preview"]["project_id"] == "alpha"
+    assert captured["apply"]["operator_subject"] == "operator"
