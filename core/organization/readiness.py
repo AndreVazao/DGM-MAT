@@ -154,8 +154,10 @@ def build_office_readiness_snapshot(
     reason_counts = Counter(reason for item in agents for reason in item["reasons"])
     total = len(agents)
     return {
-        "source": "core.organization.office+agent_registry+worker_runtime+durable_task_store",
-        "role_state": "derived_runtime_readiness",
+        "source": "core.organization.office",
+        "role_state": "declared_catalog",
+        "readiness_model": "derived_runtime_readiness",
+        "evidence_sources": ["agent_registry", "worker_runtime", "durable_task_store"],
         "activity_policy": "Read-only snapshot; no agent is activated, configured, granted permission or dispatched.",
         "states": list(READINESS_STATES), "reasons": list(READINESS_REASONS),
         "counts": {
