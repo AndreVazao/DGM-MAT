@@ -1,6 +1,6 @@
 # Approved patch application: composition audit and release blockers
 
-**Decision:** patch application remains disabled. This PR now implements the first real gate: a dedicated durable content-addressed approval ledger. It does not add an executor or activate any repository/worktree mutation path.
+**Decision:** a callable transactional applier now exists, but it is restricted to a brand-new plain directory outside the source checkout. It never writes to the original repository, creates a Git worktree, executes project code, or publishes changes. It remains untested in this session and awaits independent Muse E2E.
 
 ## Inspected components at base 68dd92d09fbabe2e7160d36d3f49a5743b7b955e
 
@@ -42,15 +42,29 @@
 - `revoke()` is limited to the creating operator and only a pending approval. Expired records transition to `EXPIRED`; divergent/replayed attempts are rejected and produce content-minimized audit events.
 - Audit rows contain event type, actor, UTC timestamp and a reason code only. No diff, prompt, token, credential or secret is stored.
 - Schema creation is transactional. Partial, unknown-version or structurally incomplete schemas fail closed; no automatic destructive migration is attempted.
-- This is a service-level gate only in this checkpoint: no HTTP/UI route, patch consumer, worktree, repository writer or executor is wired to it. A caller must pass the authenticated principal supplied by the existing local-session middleware; constructing a principal from request payload is forbidden.
+- This is a service-level gate only: no HTTP/UI route is wired. A caller must pass the authenticated principal supplied by the existing local-session middleware; constructing a principal from request payload is forbidden.
+
+### TransactionalIsolatedPatchApplier — implemented, not yet independently tested
+
+- `core/execution_fabric/transactional_isolated_patch_applier.py` accepts the immutable proposal object from #439 and a trusted host project allowlist. It requires exact project/repository identity, source root and selected file set.
+- Recomputes `proposal_sha256` from the exact UTF-8 diff, `base_sha256` using the same canonical sorted path-to-file-hash JSON as #439, and checks every actual source-file SHA-256 before approval consumption.
+- #439 does not emit a separate `context_sha256`. This applier defines it as SHA-256 of canonical UTF-8 JSON containing `project_id`, `repository_id`, and the sorted `source_sha256` mapping. The approval must be created with this exact digest via `TransactionalIsolatedPatchApplier.context_sha256()`.
+- Revalidates source hashes immediately before consuming the #440 approval. The approval is consumed once only after the proposal, source content, allowlist and every unified-diff hunk have passed validation. A consumed approval is never restored or reused after later failure.
+- The strict parser accepts modifications to existing files only; it rejects path traversal, protected/secret/binary paths or content, symlinks, duplicate/out-of-allowlist paths, metadata/mode changes, create/delete/rename/copy, malformed or nonmatching hunks, unsupported no-final-newline markers and trailing data.
+- Copies only the explicitly selected allowlisted regular UTF-8 files. It does not copy `.git`, unselected repository content, secrets, symlinks or binary files. The destination and evidence directory must be new, non-overlapping paths outside the source checkout.
+- Writes a durable evidence manifest and complete byte-for-byte backup (with hashes and original permission bits) before creating the destination copy or making the first patch write. The original source is re-hashed after backup and after apply.
+- Applies to the disposable copy only, using per-file temporary files, fsync, atomic replace, final SHA-256 verification and a write-ahead `APPLYING` manifest. Any caught failure restores every copied file from the backup and verifies hashes/modes.
+- A hard-interruption journal remains in `APPLYING`; `recover_interrupted()` validates the destination directory identity and restores only that copy. It never opens or writes the source checkout. If recovery cannot prove the rollback, the copy and evidence are retained and status remains `ROLLBACK_FAILED`.
+- Failure after approval consumption is reported as `approval_consumed_apply_failed` (or `approval_consumed_interrupted_recovery_required`); the approval is not reusable. Failure before consumption creates no copy or evidence directory.
+- This module is not wired into an API/UI or autonomous agent. It has no test runner, Git integration, commit, push, merge, or project-code execution path.
 
 ## Required implementation gates
 
 1. **Content-addressed approval — service implemented, integration pending:** a durable approval record binds exact proposal_sha256, base_sha256, context_sha256, explicit project_id, repository identity, operator identity and UTC creation/expiry. Creation requires OPERATOR principal. Consumption/revocation are transactional and single-use; the acceptance suite covers lifecycle, divergence, expiry, authorization and concurrency. The service is not yet exposed through an HTTP/UI route or connected to an executor.
-2. **Immutable base:** recompute the current base/context hashes immediately before worktree creation and compare to the approved values. A mismatch must produce zero writes.
-3. **Strict diff validator:** parse every file/hunk; exact allowlist only; reject absolute/traversal paths, symlinks, special files, secrets, binary payloads, create/delete/rename/copy, mode changes, duplicate paths and malformed/trailing data. Do not rely on assess_risk() heuristics.
-4. **Transaction/backup:** create a complete external backup and durable manifest for every affected file before the first patch write. Multi-file apply must either finish fully or restore every changed file with hash verification. If rollback cannot be proven, retain the isolated copy and backup for inspection; never touch the original checkout.
-5. **Isolation semantics:** decide whether shared .git worktree metadata mutation is acceptable and obtain an explicit operator-approved root for disposable worktrees. Never write the primary checkout, protected refs, or main branch.
+2. **Immutable base — implemented in the applier:** recompute actual file hashes, the canonical #439 base digest and the project/repository-bound context digest before approval consumption; stale input is rejected with no copy or evidence write.
+3. **Strict diff validator — implemented in the applier:** parse each hunk, verify old-side bytes against the real source and enforce exact selected-file allowlist; reject metadata changes, unsupported newline markers and nonmatching hunks.
+4. **Transaction/backup — implemented, Muse E2E pending:** durable manifest and full backup precede destination copy and patch writes; multi-file failure restores and verifies each copied file. Failed verification retains copy and evidence.
+5. **Isolation semantics — implemented as a plain copy:** no Git worktree or shared .git metadata is created or modified. Only selected allowlisted files are copied to a new directory outside the source root.
 6. **Network-denied test runner:** provide an actual OS-enforced network-denied execution boundary (not just environment filtering), a fixed command catalogue, pinned interpreter, bounded timeout/output, process-tree termination, and no credentials/profile mounts. If this cannot be established, tests must be reported not_run: isolation_unavailable; do not run them as if offline.
 7. **Evidence:** return final diff and SHA-256, per-file hashes, backup/manifest identifiers, approval provenance, exact test command/results, timeout/failure state, and retained-copy location. No commit, push, merge, or publication from the executor.
 
@@ -68,4 +82,4 @@
 
 ## Current outcome
 
-The first functional gate now exists as an isolated service and focused tests. Patch application remains disabled: no HTTP/UI route, approval consumer, worktree, repository write, backup, test runner or executor is connected. The multi-file transaction/rollback and OS-enforced network-denial gates remain open. No repository/worktree operations are performed by the approval service. The branch remains Draft and awaits independent Muse E2E; this is not a claim that patch application is ready.
+The approval ledger and transactional isolated-copy applier are implemented as callable services. No test was executed in this session, by explicit instruction; the focused test suite is authored and awaits independent Muse E2E. No worktree, Git operation, source checkout write, code execution, commit, push or merge was performed. The applier does not execute tests or project code. OS-enforced network-denied test isolation remains a separate gate and must be solved before any test runner is introduced. The applier itself is not wired to HTTP/UI or autonomous execution. This is not a claim of operational readiness until Muse verifies the complete success, failure and interruption paths.
