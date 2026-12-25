@@ -147,42 +147,39 @@ class ContentAddressedApprovalStore:
                 }
                 present = names.intersection(expected)
                 if not present:
-                    connection.executescript(
-                        """
-                        CREATE TABLE dgm_patch_approval_schema (
-                            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                            version INTEGER NOT NULL
-                        );
-                        INSERT INTO dgm_patch_approval_schema(singleton, version)
-                            VALUES (1, 1);
-                        CREATE TABLE patch_approvals (
-                            approval_id TEXT PRIMARY KEY,
-                            proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256) = 64),
-                            base_sha256 TEXT NOT NULL CHECK(length(base_sha256) = 64),
-                            context_sha256 TEXT NOT NULL CHECK(length(context_sha256) = 64),
-                            project_id TEXT NOT NULL,
-                            repository_identity TEXT NOT NULL,
-                            operator_id TEXT NOT NULL,
-                            created_at_utc TEXT NOT NULL,
-                            expires_at_utc TEXT NOT NULL,
-                            status TEXT NOT NULL CHECK(status IN ('PENDING','REVOKED','CONSUMED','EXPIRED')),
-                            revoked_at_utc TEXT,
-                            consumed_at_utc TEXT
-                        );
-                        CREATE INDEX idx_patch_approvals_project_status
-                            ON patch_approvals(project_id, status, expires_at_utc);
-                        CREATE TABLE patch_approval_events (
-                            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            approval_id TEXT NOT NULL REFERENCES patch_approvals(approval_id),
-                            event_type TEXT NOT NULL,
-                            actor_id TEXT NOT NULL,
-                            occurred_at_utc TEXT NOT NULL,
-                            reason_code TEXT NOT NULL DEFAULT ''
-                        );
-                        CREATE INDEX idx_patch_approval_events_approval
-                            ON patch_approval_events(approval_id, event_id);
-                        """
+                    connection.execute("""CREATE TABLE dgm_patch_approval_schema (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        version INTEGER NOT NULL
+                    )""")
+                    connection.execute(
+                        "INSERT INTO dgm_patch_approval_schema(singleton, version) VALUES (1, 1)"
                     )
+                    connection.execute("""CREATE TABLE patch_approvals (
+                        approval_id TEXT PRIMARY KEY,
+                        proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256) = 64),
+                        base_sha256 TEXT NOT NULL CHECK(length(base_sha256) = 64),
+                        context_sha256 TEXT NOT NULL CHECK(length(context_sha256) = 64),
+                        project_id TEXT NOT NULL,
+                        repository_identity TEXT NOT NULL,
+                        operator_id TEXT NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        expires_at_utc TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN ('PENDING','REVOKED','CONSUMED','EXPIRED')),
+                        revoked_at_utc TEXT,
+                        consumed_at_utc TEXT
+                    )""")
+                    connection.execute("""CREATE INDEX idx_patch_approvals_project_status
+                        ON patch_approvals(project_id, status, expires_at_utc)""")
+                    connection.execute("""CREATE TABLE patch_approval_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        approval_id TEXT NOT NULL REFERENCES patch_approvals(approval_id),
+                        event_type TEXT NOT NULL,
+                        actor_id TEXT NOT NULL,
+                        occurred_at_utc TEXT NOT NULL,
+                        reason_code TEXT NOT NULL DEFAULT ''
+                    )""")
+                    connection.execute("""CREATE INDEX idx_patch_approval_events_approval
+                        ON patch_approval_events(approval_id, event_id)""")
                     connection.commit()
                     return
                 if present != expected:
@@ -272,8 +269,9 @@ class ContentAddressedApprovalStore:
             raise ValueError("expires_in_seconds must be an integer.")
         if not 1 <= expires_in_seconds <= _MAX_TTL_SECONDS:
             raise ValueError(f"Approval expiry must be between 1 and {_MAX_TTL_SECONDS} seconds.")
-        created = _utc_text(self._clock())
-        expires = _utc_text(self._clock() + timedelta(seconds=expires_in_seconds))
+        now = self._clock()
+        created = _utc_text(now)
+        expires = _utc_text(now + timedelta(seconds=expires_in_seconds))
         approval_id = "patch-approval-" + uuid.uuid4().hex
         try:
             with self._transaction() as connection:
@@ -301,30 +299,38 @@ class ContentAddressedApprovalStore:
     ) -> PatchApproval:
         """Revoke a pending approval; only its creating operator may revoke it."""
         operator = _operator_id(principal)
+        failure: PatchApprovalError | None = None
+        updated = None
         try:
             with self._transaction() as connection:
                 row = connection.execute(
                     "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
                 ).fetchone()
                 if row is None:
-                    raise PatchApprovalNotFoundError("Approval not found.")
-                if not hmac.compare_digest(row["operator_id"], operator):
+                    failure = PatchApprovalNotFoundError("Approval not found.")
+                elif not hmac.compare_digest(row["operator_id"], operator):
                     self._audit(connection, approval_id, "REVOKE_REJECTED", operator, "operator_mismatch")
-                    raise PatchApprovalAuthorizationError("Only the creating operator may revoke this approval.")
-                if row["status"] != "PENDING":
-                    raise PatchApprovalStateError("Only a pending approval can be revoked.")
-                now = _utc_text(self._clock())
-                changed = connection.execute(
-                    """UPDATE patch_approvals SET status='REVOKED', revoked_at_utc=?
-                       WHERE approval_id=? AND status='PENDING'""",
-                    (now, approval_id),
-                ).rowcount
-                if changed != 1:
-                    raise PatchApprovalStateError("Approval state changed; revocation refused.")
-                self._audit(connection, approval_id, "REVOKED", operator)
-                updated = connection.execute(
-                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
-                ).fetchone()
+                    failure = PatchApprovalAuthorizationError(
+                        "Only the creating operator may revoke this approval."
+                    )
+                elif row["status"] != "PENDING":
+                    failure = PatchApprovalStateError("Only a pending approval can be revoked.")
+                else:
+                    now = _utc_text(self._clock())
+                    changed = connection.execute(
+                        """UPDATE patch_approvals SET status='REVOKED', revoked_at_utc=?
+                           WHERE approval_id=? AND status='PENDING'""",
+                        (now, approval_id),
+                    ).rowcount
+                    if changed != 1:
+                        failure = PatchApprovalStateError("Approval state changed; revocation refused.")
+                    else:
+                        self._audit(connection, approval_id, "REVOKED", operator)
+                        updated = connection.execute(
+                            "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                        ).fetchone()
+            if failure is not None:
+                raise failure
             return self._record(updated)
         except PatchApprovalError:
             raise
@@ -352,50 +358,63 @@ class ContentAddressedApprovalStore:
             "repository_identity": _required_text(repository_identity, "repository_identity", 255),
             "operator_id": operator,
         }
+        failure: PatchApprovalError | None = None
+        updated = None
         try:
             with self._transaction() as connection:
                 row = connection.execute(
                     "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
                 ).fetchone()
                 if row is None:
-                    raise PatchApprovalNotFoundError("Approval not found.")
-                if row["status"] != "PENDING":
+                    failure = PatchApprovalNotFoundError("Approval not found.")
+                elif row["status"] != "PENDING":
                     self._audit(connection, approval_id, "CONSUME_REJECTED", operator, row["status"].lower())
-                    raise PatchApprovalStateError(
+                    failure = PatchApprovalStateError(
                         f"Approval is {row['status'].lower()} and cannot be consumed."
                     )
-                now = _utc_text(self._clock())
-                if row["expires_at_utc"] <= now:
-                    connection.execute(
-                        "UPDATE patch_approvals SET status='EXPIRED' WHERE approval_id=? AND status='PENDING'",
-                        (approval_id,),
-                    )
-                    self._audit(connection, approval_id, "CONSUME_REJECTED", operator, "expired")
-                    raise PatchApprovalStateError("Approval has expired.")
-                mismatches = [
-                    key for key, value in current.items()
-                    if not hmac.compare_digest(str(row[key]), str(value))
-                ]
-                if mismatches:
-                    self._audit(
-                        connection, approval_id, "CONSUME_REJECTED", operator,
-                        "binding_mismatch:" + ",".join(sorted(mismatches)),
-                    )
-                    raise PatchApprovalBindingMismatchError(
-                        "Approval binding mismatch: " + ", ".join(sorted(mismatches))
-                    )
-                changed = connection.execute(
-                    """UPDATE patch_approvals SET status='CONSUMED', consumed_at_utc=?
-                       WHERE approval_id=? AND status='PENDING' AND expires_at_utc>?""",
-                    (now, approval_id, now),
-                ).rowcount
-                if changed != 1:
-                    self._audit(connection, approval_id, "CONSUME_REJECTED", operator, "atomic_claim_lost")
-                    raise PatchApprovalStateError("Approval could not be atomically consumed.")
-                self._audit(connection, approval_id, "CONSUMED", operator)
-                updated = connection.execute(
-                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
-                ).fetchone()
+                else:
+                    now = _utc_text(self._clock())
+                    if row["expires_at_utc"] <= now:
+                        connection.execute(
+                            "UPDATE patch_approvals SET status='EXPIRED' WHERE approval_id=? AND status='PENDING'",
+                            (approval_id,),
+                        )
+                        self._audit(connection, approval_id, "CONSUME_REJECTED", operator, "expired")
+                        failure = PatchApprovalStateError("Approval has expired.")
+                    else:
+                        mismatches = [
+                            key for key, value in current.items()
+                            if not hmac.compare_digest(str(row[key]), str(value))
+                        ]
+                        if mismatches:
+                            self._audit(
+                                connection, approval_id, "CONSUME_REJECTED", operator,
+                                "binding_mismatch:" + ",".join(sorted(mismatches)),
+                            )
+                            failure = PatchApprovalBindingMismatchError(
+                                "Approval binding mismatch: " + ", ".join(sorted(mismatches))
+                            )
+                        else:
+                            changed = connection.execute(
+                                """UPDATE patch_approvals SET status='CONSUMED', consumed_at_utc=?
+                                   WHERE approval_id=? AND status='PENDING' AND expires_at_utc>?""",
+                                (now, approval_id, now),
+                            ).rowcount
+                            if changed != 1:
+                                self._audit(
+                                    connection, approval_id, "CONSUME_REJECTED",
+                                    operator, "atomic_claim_lost",
+                                )
+                                failure = PatchApprovalStateError(
+                                    "Approval could not be atomically consumed."
+                                )
+                            else:
+                                self._audit(connection, approval_id, "CONSUMED", operator)
+                                updated = connection.execute(
+                                    "SELECT * FROM patch_approvals WHERE approval_id = ?", (approval_id,)
+                                ).fetchone()
+            if failure is not None:
+                raise failure
             return self._record(updated)
         except PatchApprovalError:
             raise
