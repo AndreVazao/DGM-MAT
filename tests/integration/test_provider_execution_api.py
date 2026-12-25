@@ -13,6 +13,7 @@ from core.providers.base.provider_base import ProviderBase
 class FakeProvider(ProviderBase):
     def __init__(self):
         super().__init__("api-test-provider")
+        self.transport_configured = True
         self.health_metrics["last_check"] = 1
         self.health_metrics["status"] = "ok"
         self.health_metrics["quota_used"] = 0
