@@ -281,12 +281,13 @@ def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_
     assert "--unshare-net" in prefix
     assert "--unshare-pid" in prefix
     assert "--die-with-parent" in prefix
-    assert prefix.index("--bind") < prefix.index("--tmpfs")
+    assert prefix.index("--tmpfs") < prefix.index("--bind")
 
 
 def test_network_bootstrap_rejects_host_namespace_external_interface_and_route():
-    assert 'os.stat("/proc/self/ns/net").st_ino == expected' in BOOTSTRAP
-    assert 'socket.if_nameindex()} - {"lo"}' in BOOTSTRAP
+    assert 'os.stat("/proc/self/ns/net").st_ino' in BOOTSTRAP
+    assert "inode == expected" in BOOTSTRAP
+    assert 'socket.if_nameindex()} != {"lo"}' in BOOTSTRAP
     assert 'fields[1] == "00000000"' in BOOTSTRAP
 
 
@@ -309,3 +310,41 @@ def test_original_checkout_is_never_the_test_copy(tmp_path):
     assert original != copy
     assert json.loads((evidence / "manifest.json").read_text())["destination"] == str(copy)
     assert (original / "README.md").read_text(encoding="utf-8") == "original stays intact\n"
+
+
+def test_user_namespace_fallback_masks_proc_and_host_roots(tmp_path):
+    _, copy, evidence, _ = make_applied_copy(tmp_path)
+    runner = IsolatedCopyTestRunner()
+    prefix = runner._sandbox_prefix(
+        "/usr/bin/bwrap", copy, tmp_path / "original",
+        Path("/var/tmp/dgm-prefix-test"), 123, evidence,
+        user_namespace_fallback=True,
+    )
+    assert "--unshare-user" in prefix
+    assert "--unshare-net" in prefix and "--unshare-pid" in prefix
+    # /proc is masked, never the host process table, in the fallback backend.
+    assert prefix[prefix.index("/proc") - 1] == "--tmpfs"
+    for masked in ("/var/tmp", "/sys", "/home", "/tmp"):
+        assert masked in prefix
+    # Copy bind happens after masking so host paths stay hidden.
+    assert prefix.index("--tmpfs") < prefix.index("--bind")
+
+
+def test_runner_refuses_to_reexecute_when_result_already_recorded(tmp_path):
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    (evidence / "test-run-result.json").write_text("{}", encoding="utf-8")
+    result = run(
+        IsolatedCopyTestRunner(), evidence, hashes,
+        ["tests/test_sample.py"], original, copy,
+    )
+    assert result.status == "refused"
+    assert result.error_code == "test_result_already_exists"
+    assert result.exit_code is None
+
+
+def test_redaction_catches_secret_glued_to_preceding_text():
+    from core.execution_fabric.isolated_copy_test_runner import _redact
+
+    assert "supersecretvalue123" not in _redact(
+        'write("\\napi_key=supersecretvalue123\\n")'
+    )

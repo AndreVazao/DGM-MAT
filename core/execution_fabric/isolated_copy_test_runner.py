@@ -21,7 +21,7 @@ MAX_OUTPUT = 32768
 MAX_MANIFEST = 262144
 SHA = re.compile(r"^[0-9a-f]{64}$")
 REDACT = (
-    re.compile(r"""(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\r\n,;]+)"""),
+    re.compile(r"""(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)\b\s*[:=]\s*(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\r\n,;]+)"""),
     re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", re.IGNORECASE),
@@ -29,18 +29,37 @@ REDACT = (
 BOOTSTRAP = r'''
 import os, sys, socket, resource
 expected = int(sys.argv[1])
-if os.stat("/proc/self/ns/net").st_ino == expected:
-    raise SystemExit(120)
 if {name for _, name in socket.if_nameindex()} != {"lo"}:
     raise SystemExit(121)
 try:
-    routes = open("/proc/net/route", "r", encoding="ascii").read().splitlines()[1:]
+    inode = os.stat("/proc/self/ns/net").st_ino
 except OSError:
-    raise SystemExit(122)
-for line in routes:
-    fields = line.split()
-    if len(fields) >= 4 and fields[1] == "00000000" and fields[0] != "lo":
-        raise SystemExit(123)
+    inode = None
+if inode is None:
+    # /proc is deliberately masked in the user-namespace fallback backend:
+    # prove isolation by interface set plus a refused literal-IP connect
+    # (no DNS, no payload) instead of trusting the launcher flags alone.
+    probe = socket.socket()
+    probe.settimeout(1)
+    try:
+        probe.connect(("1.1.1.1", 53))
+    except OSError:
+        pass
+    else:
+        raise SystemExit(126)
+    finally:
+        probe.close()
+else:
+    if inode == expected:
+        raise SystemExit(120)
+    try:
+        routes = open("/proc/net/route", "r", encoding="ascii").read().splitlines()[1:]
+    except OSError:
+        raise SystemExit(122)
+    for line in routes:
+        fields = line.split()
+        if len(fields) >= 4 and fields[1] == "00000000" and fields[0] != "lo":
+            raise SystemExit(123)
 if sys.argv[2] == "probe":
     raise SystemExit(0)
 cpu, fsize, nproc = (int(x) for x in sys.argv[3:6])
@@ -356,20 +375,24 @@ class IsolatedCopyTestRunner:
         source: Path,
         mountpoint: Path,
         parent_inode: int,
+        evidence: Path | None = None,
+        user_namespace_fallback: bool = False,
     ) -> list[str]:
-        # Bind the host copy before masking /tmp or HOME: the source path may
-        # itself live below one of those directories.
         command = [
             bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
-            "--ro-bind", "/", "/",
-            "--bind", str(copy), str(mountpoint),
-            "--chdir", str(mountpoint),
-            "--tmpfs", "/tmp",
         ]
+        if user_namespace_fallback:
+            # Some hosts (containers without CAP_NET_ADMIN in the initial
+            # namespace) cannot configure loopback for a plain net namespace;
+            # a user namespace makes the same net/pid/mount isolation usable.
+            command.extend(["--unshare-user", "--uid", "0", "--gid", "0"])
+        command.extend(["--ro-bind", "/", "/"])
         protected_paths = (
-            Path("/home"), Path("/root"), Path("/run"), Path("/etc/ssh"),
-            Path("/etc/ssl/private"), Path("/var/lib"), Path("/mnt"),
-            Path("/media"), Path("/srv"), Path.home(),
+            Path("/tmp"), Path("/home"), Path("/root"), Path("/run"),
+            Path("/var/tmp"), Path("/var/log"), Path("/var/cache"),
+            Path("/var/lib"), Path("/mnt"), Path("/media"), Path("/srv"),
+            Path("/sys"), Path("/etc/ssh"), Path("/etc/ssl/private"),
+            Path.home(),
         )
         mounted_roots: list[Path] = []
         for protected in dict.fromkeys(protected_paths):
@@ -378,11 +401,36 @@ class IsolatedCopyTestRunner:
             if protected.exists() and protected.is_dir():
                 command.extend(["--tmpfs", str(protected)])
                 mounted_roots.append(protected)
-        if not any(self._is_relative_to(source, p) for p in (*mounted_roots, Path("/tmp"))):
-            command.extend(["--tmpfs", str(source)])
+        for secret_file in (Path("/etc/shadow"), Path("/etc/gshadow")):
+            if secret_file.exists():
+                command.extend(["--ro-bind", "/dev/null", str(secret_file)])
+        # Bind the applied copy at the mountpoint only after masking, so a
+        # copy/evidence/original below a masked root stays reachable solely
+        # through this bind, never through its host path.
+        command.extend(["--bind", str(copy), str(mountpoint)])
+        # The interpreter may live in a venv below a masked root (e.g. HOME);
+        # re-bind only that prefix read-only so pytest remains importable
+        # without unmasking the rest of the home directory.
+        for prefix in dict.fromkeys((Path(sys.prefix), Path(sys.base_prefix))):
+            if prefix != Path("/") and any(
+                self._is_relative_to(prefix, root) for root in mounted_roots
+            ) and prefix.is_dir():
+                command.extend(["--ro-bind", str(prefix), str(prefix)])
+        for hidden in (source, evidence):
+            if hidden is not None and not any(
+                self._is_relative_to(hidden, root) for root in mounted_roots
+            ) and hidden != mountpoint and not self._is_relative_to(mountpoint, hidden):
+                command.extend(["--tmpfs", str(hidden)])
+        command.extend(["--chdir", str(mountpoint), "--dir", "/tmp/dgm-test-home"])
+        if user_namespace_fallback:
+            # Mounting a fresh /proc is denied on hosts whose /proc carries
+            # masked overmounts; mask it entirely instead of exposing the
+            # host process table, and let BOOTSTRAP verify without /proc.
+            command.extend(["--tmpfs", "/proc"])
+        else:
+            command.extend(["--proc", "/proc"])
         command.extend([
-            "--dir", "/tmp/dgm-test-home",
-            "--proc", "/proc", "--dev", "/dev", "--clearenv",
+            "--dev", "/dev", "--clearenv",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "HOME", "/tmp/dgm-test-home",
             "--setenv", "TMPDIR", "/tmp", "--setenv", "TEMP", "/tmp", "--setenv", "TMP", "/tmp",
@@ -523,11 +571,26 @@ class IsolatedCopyTestRunner:
             bwrap = self._trusted_bwrap()
             if not bwrap:
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
+            if (evidence / "test-run-result.json").exists() or (
+                evidence / "test-run-result.json"
+            ).is_symlink():
+                raise IsolatedCopyRunnerError("test_result_already_exists")
             parent_inode = os.stat("/proc/self/ns/net").st_ino
             mountpoint = self._create_mountpoint(evidence, copy, source)
-            prefix = self._sandbox_prefix(bwrap, copy, source, mountpoint, parent_inode)
+            prefix = self._sandbox_prefix(
+                bwrap, copy, source, mountpoint, parent_inode, evidence
+            )
+            isolation_label = "linux_bwrap_net_pid_mount_namespaces_verified"
             if not self._probe_network(prefix):
-                raise IsolatedCopyRunnerError("network_isolation_unavailable")
+                prefix = self._sandbox_prefix(
+                    bwrap, copy, source, mountpoint, parent_inode, evidence,
+                    user_namespace_fallback=True,
+                )
+                if not self._probe_network(prefix):
+                    raise IsolatedCopyRunnerError("network_isolation_unavailable")
+                isolation_label = (
+                    "linux_bwrap_user_net_pid_mount_namespaces_verified"
+                )
             pytest_args = ["-m", "pytest", "-q", "-c", "/dev/null", "-p", "no:cacheprovider", "--disable-warnings", *selected]
             command = [*prefix, "exec", str(self.timeout_seconds + 2), str(16 * 1024 * 1024), "32", sys.executable, *pytest_args]
             code, stdout, stderr, truncated, duration = self._capture(command, copy)
@@ -535,8 +598,8 @@ class IsolatedCopyTestRunner:
             error_code = "resource_limits_unavailable" if code == 125 else None
             result = IsolatedTestRunResult(
                 status, proposal_sha, copy_sha, self._post_run_sha(copy, hashes),
-                selected, code, stdout, stderr, truncated, duration,
-                "linux_bwrap_net_pid_mount_namespaces_verified", None, error_code,
+                selected, code, _redact(stdout), _redact(stderr), truncated,
+                duration, isolation_label, None, error_code,
             )
         except IsolatedCopyRunnerError as exc:
             code = str(exc)
