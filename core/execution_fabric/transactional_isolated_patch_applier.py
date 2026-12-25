@@ -67,6 +67,10 @@ class PatchCopyError(TransactionalPatchError):
     """The isolated copy could not be created or verified."""
 
 
+class SimulatedProcessInterruption(BaseException):
+    """Test-only hard-crash seam; leaves APPLYING state for explicit recovery."""
+
+
 @dataclass(frozen=True)
 class PatchApplyResult:
     status: str
@@ -680,8 +684,9 @@ class TransactionalIsolatedPatchApplier:
             )
         except BaseException as exc:
             code = _error_code(exc)
+            simulated_interruption = isinstance(exc, SimulatedProcessInterruption)
             rollback_verified: bool | None = None
-            if consumed and evidence_path is not None and evidence_path.exists() and destination_path is not None and destination_path.exists():
+            if not simulated_interruption and consumed and evidence_path is not None and evidence_path.exists() and destination_path is not None and destination_path.exists():
                 try:
                     manifest_path = evidence_path / "manifest.json"
                     if manifest_path.exists():
@@ -699,7 +704,7 @@ class TransactionalIsolatedPatchApplier:
                             _write_manifest(evidence_path, loaded)
                 except BaseException:
                     rollback_verified = False
-            if consumed and evidence_path is not None and evidence_path.exists():
+            if not simulated_interruption and consumed and evidence_path is not None and evidence_path.exists():
                 try:
                     manifest_path = evidence_path / "manifest.json"
                     if manifest_path.exists():
@@ -715,7 +720,7 @@ class TransactionalIsolatedPatchApplier:
                 except BaseException:
                     pass
             return PatchApplyResult(
-                "approval_consumed_apply_failed" if consumed else "rejected_before_consumption",
+                ("approval_consumed_interrupted_recovery_required" if simulated_interruption else "approval_consumed_apply_failed") if consumed else "rejected_before_consumption",
                 approval_id, consumed,
                 str(destination_path) if destination_path else None,
                 str(evidence_path) if evidence_path else None,
