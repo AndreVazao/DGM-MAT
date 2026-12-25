@@ -198,7 +198,7 @@ class IsolatedCopyTestRunner:
             or identity.get("inode") != copy_stat.st_ino
         ):
             raise IsolatedCopyRunnerError("copy_directory_identity_mismatch")
-        if manifest.get("approval_consumed") is not True or not isinstance(manifest.get("approval_id"), str):
+        if manifest.get("approval_consumed") is not True or not isinstance(manifest.get("approval_id"), str) or not manifest.get("approval_id"):
             raise IsolatedCopyRunnerError("applied_approval_proof_missing")
         try:
             evidence.relative_to(source)
