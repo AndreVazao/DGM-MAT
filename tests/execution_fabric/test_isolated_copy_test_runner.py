@@ -175,7 +175,8 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
         assert "-m" in command and "pytest" in command
         assert "tests/test_sample.py" in command
         assert "--" in command
-        assert "/tmp/dgm-isolated-copy" in command
+        assert str(copy) in command
+        assert "--chdir" in command
         return exit_code, "password=secret-value-123", "test output", True, 17
 
     monkeypatch.setattr(runner, "_capture", fake_capture)
@@ -222,7 +223,9 @@ def test_process_tree_and_resource_limits_are_part_of_the_enforced_bootstrap():
 def test_linux_sandbox_uses_clear_environment_and_disables_external_plugins(tmp_path):
     _, copy, _, _ = make_applied_copy(tmp_path)
     runner = IsolatedCopyTestRunner()
-    prefix = runner._sandbox_prefix("/usr/bin/bwrap", copy, tmp_path / "original", 123)
+    mountpoint = tmp_path / "mountpoint"
+    mountpoint.mkdir()
+    prefix = runner._sandbox_prefix("/usr/bin/bwrap", copy, tmp_path / "original", mountpoint, 123)
     assert "--clearenv" in prefix
     assert "PYTEST_DISABLE_PLUGIN_AUTOLOAD" in prefix
     assert "PYTEST_ADDOPTS" in prefix
