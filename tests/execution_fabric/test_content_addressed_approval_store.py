@@ -220,3 +220,55 @@ def test_partial_or_unknown_schema_fails_closed(tmp_path):
 
     with pytest.raises(PatchApprovalStorageError):
         ContentAddressedApprovalStore(path)
+
+
+def test_duplicate_unexpired_pending_binding_is_refused(store_and_clock):
+    store, state = store_and_clock
+    first = create(store)
+    with pytest.raises(PatchApprovalStateError, match="already exists"):
+        create(store)
+    assert consume(store, first.approval_id).status == "CONSUMED"
+    # Explicit re-approval after consumption is a new operator decision.
+    second = create(store)
+    assert second.approval_id != first.approval_id
+    state["now"] += timedelta(seconds=301)
+    third = create(store)
+    assert third.status == "PENDING"
+    events = store.list_audit(second.approval_id, principal=OPERATOR)
+    assert events[-1]["event_type"] == "EXPIRED"
+
+
+def test_control_characters_and_credential_repository_identity_are_refused(store_and_clock):
+    store, _ = store_and_clock
+    with pytest.raises(ValueError):
+        create(store, project_id="A\nB")
+    with pytest.raises(ValueError):
+        create(store, repository_identity="https://user:pass@example/repo")
+
+
+def test_database_symlink_is_refused(tmp_path):
+    target = tmp_path / "target.sqlite3"
+    ContentAddressedApprovalStore(target)
+    link = tmp_path / "link.sqlite3"
+    link.symlink_to(target)
+    with pytest.raises(PatchApprovalStorageError, match="symlink"):
+        ContentAddressedApprovalStore(link)
+
+
+def test_altered_schema_trigger_or_missing_index_fails_closed(tmp_path):
+    triggered = tmp_path / "triggered.sqlite3"
+    ContentAddressedApprovalStore(triggered)
+    with sqlite3.connect(triggered) as connection:
+        connection.execute(
+            "CREATE TRIGGER flip AFTER INSERT ON patch_approvals BEGIN "
+            "UPDATE patch_approvals SET status='CONSUMED' WHERE approval_id=NEW.approval_id; END"
+        )
+    with pytest.raises(PatchApprovalStorageError):
+        ContentAddressedApprovalStore(triggered)
+
+    unindexed = tmp_path / "unindexed.sqlite3"
+    ContentAddressedApprovalStore(unindexed)
+    with sqlite3.connect(unindexed) as connection:
+        connection.execute("DROP INDEX idx_patch_approvals_project_status")
+    with pytest.raises(PatchApprovalStorageError):
+        ContentAddressedApprovalStore(unindexed)
