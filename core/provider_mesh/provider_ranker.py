@@ -22,7 +22,16 @@ class ProviderRanker:
 
         for name in providers:
             provider = provider_registry.get_provider(name)
-            if not provider or not provider.is_available():
+            config = getattr(provider, "config", {}) if provider else {}
+            if (
+                not provider
+                or getattr(provider, "transport_configured", False) is not True
+                or getattr(provider, "local_only", False) is not True
+                or not isinstance(config, dict)
+                or config.get("billing_mode") != "local_only"
+                or config.get("cost_verified") is not True
+                or not provider.is_available()
+            ):
                 continue
 
             # Base score from capabilities
