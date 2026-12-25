@@ -380,6 +380,7 @@ def test_governed_chat_never_sends_secret_like_conversation_content(tmp_path, mo
 
         def __init__(self):
             super().__init__("nvidia_nim")
+            self.transport_configured = True
             self.config.update({"billing_mode": "free_tier", "cost_verified": True})
             self.capabilities["cost_profile"] = "free"
             self.health_metrics.update({"status": "ok", "last_check": 1, "quota_used": 0, "quota_limit": 5})
