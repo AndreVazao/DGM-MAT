@@ -744,10 +744,14 @@ class VaultRawEvidenceImporter:
                 existing = None
                 if has_classifications:
                     existing = db.execute(
-                        "SELECT kind FROM raw_message_classifications WHERE source_sha256=? "
+                        "SELECT kind,project_id FROM raw_message_classifications WHERE source_sha256=? "
                         "AND conversation_id=? AND message_id=?",
                         (item["source_sha256"], item["conversation_id"], item["message_id"]),
                     ).fetchone()
+                if existing and existing["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Existing classification is not bound to the requested project"
+                    )
                 if existing and existing["kind"] != item["kind"]:
                     raise VaultRawClassificationConflict(
                         "Raw message already has a different explicit classification; no records were written"
@@ -871,10 +875,14 @@ class VaultRawEvidenceImporter:
                 existing = None
                 if classification_table:
                     existing = db.execute(
-                        "SELECT kind FROM raw_message_classifications "
+                        "SELECT kind,project_id FROM raw_message_classifications "
                         "WHERE source_sha256=? AND conversation_id=? AND message_id=?",
                         (item["source_sha256"], item["conversation_id"], item["message_id"]),
                     ).fetchone()
+                if existing and existing["project_id"] != project:
+                    raise VaultRawClassificationNotFound(
+                        "Existing classification is not bound to the requested project"
+                    )
                 if existing and existing["kind"] != item["kind"]:
                     raise VaultRawClassificationConflict(
                         "Raw message already has a different explicit classification; no records were written"
