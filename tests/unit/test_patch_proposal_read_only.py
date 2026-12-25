@@ -15,11 +15,15 @@ def setup(tmp_path):
     file=root/"src"/"example.py"; file.write_text("old = 1\n",encoding="utf-8")
     return root,file,{"p":{"repository_id":"repo","repo_root":str(root),"files":["src/example.py"]}}
 def make(cfg,response=None):
-    def transport(url,model,prompt,timeout):
+    candidate=ReadOnlyPatchProposalEngine(cfg,ollama_base_url="http://127.0.0.1:11434",model="qwen2.5-coder:1.5b")
+    def local_model_stub(url,model,prompt,timeout):
         assert url=="http://127.0.0.1:11434" and model=="qwen2.5-coder:1.5b"
         assert "untrusted data" in prompt
-        return response if response is not None else {"diff":DIFF,"rationale":"Bounded correction.","risks":["Behaviour change."],"tests":["Focused unit test."]}
-    return ReadOnlyPatchProposalEngine(cfg,ollama_base_url="http://127.0.0.1:11434",model="qwen2.5-coder:1.5b",transport=transport)
+        payload=response if response is not None else {"diff":DIFF,"rationale":"Bounded correction.","risks":["Behaviour change."],"tests":["Focused unit test."]}
+        import json
+        return json.dumps(payload)
+    candidate._generate=local_model_stub
+    return candidate
 def ask(engine,**kw):
     args={"project_id":"p","repository_id":"repo","objective":"Correct example safely.","allowed_paths":["src/example.py"]}; args.update(kw)
     return engine.propose(**args)
