@@ -24,10 +24,10 @@ def owner_api(monkeypatch, tmp_path):
 class FakeProposal:
     status="proposed"; reason=None; diff="---"
     proposal_sha256=hashlib.sha256(b"---").hexdigest()
-    base_sha256=hashlib.sha256(b"base").hexdigest()
     source_sha256={"src/module.py":hashlib.sha256(b"VALUE = 1\n").hexdigest()}
+    base_sha256=hashlib.sha256(json.dumps(source_sha256,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     def to_dict(self):
-        return {"status":self.status,"diff":self.diff,"proposal_sha256":self.proposal_sha256,"base_sha256":self.base_sha256,"source_sha256":self.source_sha256,"read_only":True,"applied":False}
+        return {"status":self.status,"project_id":"project-a","repository_id":"repo-a","objective":"Correct the module","diff":self.diff,"proposal_sha256":self.proposal_sha256,"base_sha256":self.base_sha256,"source_sha256":self.source_sha256,"read_only":True,"applied":False}
 
 class FakeEngine:
     def __init__(self,*args,**kwargs): pass
@@ -113,3 +113,29 @@ def test_http_duplicate_proposal_request_is_rejected(owner_api,monkeypatch):
     assert first.status_code==201
     duplicate=create(client,owner)
     assert duplicate.status_code==409
+
+
+def test_context_hash_matches_isolated_applier_binding(owner_api,monkeypatch):
+    from core.execution_fabric.transactional_isolated_patch_applier import TransactionalIsolatedPatchApplier
+    client,owner,_,_,_=owner_api
+    monkeypatch.setattr(patch_owner_api,"ReadOnlyPatchProposalEngine",FakeEngine)
+    data=create(client,owner).json()
+    assert data["context_sha256"]==TransactionalIsolatedPatchApplier.context_sha256(
+        project_id="project-a",repository_id="repo-a",source_sha256=FakeProposal.source_sha256)
+
+def test_get_before_create_creates_no_database(owner_api):
+    client,owner,_,_,tmp_path=owner_api
+    assert client.get("/operator/patch-proposals/nope",headers=owner).status_code==404
+    assert not (tmp_path/"owner-patch.sqlite3").exists()
+
+def test_tampered_payload_is_neither_served_nor_confirmed(owner_api,monkeypatch):
+    import sqlite3
+    client,owner,_,_,tmp_path=owner_api
+    monkeypatch.setattr(patch_owner_api,"ReadOnlyPatchProposalEngine",FakeEngine)
+    data=create(client,owner).json()
+    db=sqlite3.connect(tmp_path/"owner-patch.sqlite3")
+    payload=json.loads(db.execute("SELECT payload_json FROM dgm_owner_patch_proposals").fetchone()[0])
+    payload["diff"]="tampered"
+    db.execute("UPDATE dgm_owner_patch_proposals SET payload_json=?",(json.dumps(payload),)); db.commit(); db.close()
+    assert client.get("/operator/patch-proposals/"+data["proposal_id"],headers=owner).status_code==503
+    assert client.post("/operator/patch-proposals/"+data["proposal_id"]+"/confirm",headers=owner,json=confirmation(data)).status_code==409
