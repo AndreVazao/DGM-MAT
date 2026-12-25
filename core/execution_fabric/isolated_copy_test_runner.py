@@ -381,6 +381,7 @@ class IsolatedCopyTestRunner:
         if not any(self._is_relative_to(source, p) for p in (*mounted_roots, Path("/tmp"))):
             command.extend(["--tmpfs", str(source)])
         command.extend([
+            "--dir", "/tmp/dgm-test-home",
             "--proc", "/proc", "--dev", "/dev", "--clearenv",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "HOME", "/tmp/dgm-test-home",
