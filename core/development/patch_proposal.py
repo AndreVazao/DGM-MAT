@@ -22,6 +22,7 @@ class PatchProposal:
     base_sha256: str | None
     source_sha256: dict[str, str]
     provenance: dict[str, Any]
+    proposal_sha256: str | None = None
     read_only: bool = True
     applied: bool = False
     def to_dict(self):
@@ -32,7 +33,7 @@ class ReadOnlyPatchProposalEngine:
     MAX_DIFF=65536; MAX_LINES=1000; MAX_TIMEOUT=30
     PROJECT=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     SAFE_PATH=re.compile(r"^[A-Za-z0-9._/-]{1,240}$")
-    SECRET=re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|password|passwd|secret|client[_-]?secret)\s*[:=]\s*['\"]?[^'\"\s]{6,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+    SECRET=re.compile(r"(?i)[\"']?\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret)[\"']?\s*[:=]\s*[\"']?[^\"\s]{6,}|\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{10,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
     PROTECTED={".git",".ssh","secret","secrets","credential","credentials","token","tokens","private","certificates"}
     PROTECTED_NAMES={".env",".env.local",".env.production","credentials.json","secrets.json","id_rsa","id_ed25519"}
     def __init__(self, project_allowlist: dict[str,dict[str,Any]], *, ollama_base_url=None, model=None, timeout_seconds=20):
@@ -43,9 +44,11 @@ class ReadOnlyPatchProposalEngine:
         self.timeout=timeout_seconds
     @staticmethod
     def _endpoint(value):
-        if not isinstance(value,str) or len(value)>200: raise PatchProposalBlocked("Explicit Ollama endpoint required.")
+        if not isinstance(value,str) or len(value)>200 or any(c.isspace() or ord(c)<32 for c in value): raise PatchProposalBlocked("Explicit Ollama endpoint required.")
         p=urllib.parse.urlsplit(value)
-        if p.scheme!="http" or p.hostname not in {"localhost","127.0.0.1","::1"} or p.port not in {None,11434} or p.username or p.password or p.query or p.fragment:
+        try: port=p.port
+        except ValueError: raise PatchProposalBlocked("Only unauthenticated HTTP loopback Ollama on port 11434 is allowed.") from None
+        if p.scheme!="http" or p.hostname not in {"localhost","127.0.0.1","::1"} or port!=11434 or p.path not in {"","/"} or p.username or p.password or p.query or p.fragment:
             raise PatchProposalBlocked("Only unauthenticated HTTP loopback Ollama on port 11434 is allowed.")
         return value.rstrip("/")
     @classmethod
@@ -53,7 +56,7 @@ class ReadOnlyPatchProposalEngine:
         if not isinstance(value,str) or not cls.SAFE_PATH.fullmatch(value) or "\\" in value or value.startswith("/") or re.match(r"^[A-Za-z]:",value):
             raise PatchProposalBlocked("Unsafe repository-relative path.")
         p=PurePosixPath(value)
-        if any(x in {"",".",".."} for x in p.parts) or any(x.casefold() in cls.PROTECTED for x in p.parts):
+        if p.as_posix()!=value or any(x in {"",".",".."} for x in p.parts) or any(x.casefold() in cls.PROTECTED for x in p.parts):
             raise PatchProposalBlocked("Traversal or protected path denied.")
         name=p.name.casefold()
         if name in cls.PROTECTED_NAMES or name.startswith(".env") or p.suffix.casefold() in {".pem",".key",".p12",".pfx",".keystore",".kdbx"}:
@@ -77,6 +80,7 @@ class ReadOnlyPatchProposalEngine:
         if not set(requested)<=allowed: raise PatchProposalBlocked("Requested paths exceed project allowlist.")
         return root,requested
     def _context(self,root,requested):
+        cls=type(self)
         content={}; hashes={}; total=0
         for rel in requested:
             candidate=root.joinpath(*PurePosixPath(rel).parts); cursor=root
@@ -86,7 +90,7 @@ class ReadOnlyPatchProposalEngine:
             try:
                 resolved=candidate.resolve(strict=True); resolved.relative_to(root)
                 if not resolved.is_file(): raise PatchProposalBlocked("Only regular text files are allowed.")
-                raw=resolved.read_bytes()
+                with resolved.open("rb") as handle: raw=handle.read(cls.MAX_FILE+1)
             except PatchProposalBlocked: raise
             except (OSError,RuntimeError,ValueError): raise PatchProposalBlocked("Requested file cannot be safely read.") from None
             if len(raw)>self.MAX_FILE: raise PatchProposalBlocked("File exceeds 64 KB context limit.")
@@ -102,10 +106,14 @@ class ReadOnlyPatchProposalEngine:
     def _generate(base,model,prompt,timeout):
         req=urllib.request.Request(base+"/api/generate",data=json.dumps({"model":model,"prompt":prompt,"stream":False,"format":"json","options":{"temperature":0,"num_predict":12000}}).encode(),headers={"Content-Type":"application/json"},method="POST")
         try:
-            opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self,*args,**kwargs): return None
+            opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
             with opener.open(req,timeout=timeout) as response:
                 if response.status!=200: raise RuntimeError("ollama_http_status")
-                obj=json.loads(response.read(2000001).decode("utf-8"))
+                payload=response.read(2000001)
+                if len(payload)>2000000: raise RuntimeError("ollama_response_too_large")
+                obj=json.loads(payload.decode("utf-8"))
         except (OSError,urllib.error.URLError,TimeoutError,UnicodeDecodeError,json.JSONDecodeError):
             raise RuntimeError("ollama_loopback_unavailable") from None
         result=obj.get("response") if isinstance(obj,dict) else None
@@ -115,26 +123,48 @@ class ReadOnlyPatchProposalEngine:
     def _validate_diff(cls,diff,requested):
         if not isinstance(diff,str) or not diff.strip(): raise PatchProposalBlocked("No unified diff returned.")
         if len(diff.encode())>cls.MAX_DIFF or len(diff.splitlines())>cls.MAX_LINES: raise PatchProposalBlocked("Diff exceeds size/line limits.")
-        if "\x00" in diff or "GIT binary patch" in diff or "Binary files " in diff: raise PatchProposalBlocked("Binary diff denied.")
-        if any(x in diff for x in ("new file mode ","deleted file mode ","rename from ","rename to ","copy from ","copy to ")): raise PatchProposalBlocked("Create/delete/rename/copy diff denied.")
-        sections=re.split(r"(?m)(?=^diff --git )",diff.strip()); seen=set()
+        if "\x00" in diff: raise PatchProposalBlocked("Binary diff denied.")
+        text=diff.strip("\n")
+        starts=[m.start() for m in re.finditer(r"(?m)^diff --git ",text)]
+        if not starts or starts[0]!=0: raise PatchProposalBlocked("Malformed unified diff header.")
+        sections=[text[a:b] for a,b in zip(starts,starts[1:]+[len(text)])]
+        seen=set()
         for section in sections:
-            lines=section.splitlines()
-            if not lines or not lines[0].startswith("diff --git "): raise PatchProposalBlocked("Malformed unified diff header.")
+            lines=section.rstrip("\n").splitlines()
             m=re.fullmatch(r"diff --git a/([^\s]+) b/([^\s]+)",lines[0])
             if not m: raise PatchProposalBlocked("Malformed diff paths.")
             old,new=map(cls._path,m.groups())
             if old!=new or old not in requested or old in seen: raise PatchProposalBlocked("Diff path outside exact allowlist.")
             seen.add(old)
-            if len(lines)<4 or lines[1]!=f"--- a/{old}" or lines[2]!=f"+++ b/{new}" or not any(x.startswith("@@ ") for x in lines[3:]):
-                raise PatchProposalBlocked("Only existing-file unified modifications with hunks are accepted.")
-            if any(x in {"--- /dev/null","+++ /dev/null"} for x in lines): raise PatchProposalBlocked("Create/delete denied.")
+            i=1
+            if i<len(lines) and lines[i].startswith("index "):
+                if not re.fullmatch(r"index [0-9a-fA-F]+\.\.[0-9a-fA-F]+( \d{6})?",lines[i]): raise PatchProposalBlocked("Malformed diff index.")
+                i+=1
+            if i+1>=len(lines) or lines[i]!=f"--- a/{old}" or lines[i+1]!=f"+++ b/{new}":
+                raise PatchProposalBlocked("Only existing-file unified modifications are accepted.")
+            i+=2; hunks=0
+            while i<len(lines):
+                hm=re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*",lines[i])
+                if not hm: raise PatchProposalBlocked("Malformed diff hunk or trailing content.")
+                old_count=int(hm.group(2) or 1); new_count=int(hm.group(4) or 1); i+=1; hunks+=1
+                seen_old=seen_new=0
+                while seen_old<old_count or seen_new<new_count:
+                    if i>=len(lines): raise PatchProposalBlocked("Truncated diff hunk.")
+                    line=lines[i]; i+=1
+                    if line=="\\ No newline at end of file": continue
+                    if not line or line[0] not in " +-": raise PatchProposalBlocked("Malformed diff hunk line.")
+                    if line[0] in " -": seen_old+=1
+                    if line[0] in " +": seen_new+=1
+                    if seen_old>old_count or seen_new>new_count: raise PatchProposalBlocked("Diff hunk counts exceeded.")
+                if i<len(lines) and lines[i]=="\\ No newline at end of file": i+=1
+            if not hunks: raise PatchProposalBlocked("Diff without hunks denied.")
         if not seen: raise PatchProposalBlocked("Empty proposal.")
         return diff
     def propose(self,*,project_id,repository_id,objective,allowed_paths):
         if not isinstance(project_id,str) or not project_id.strip(): raise PatchProposalBlocked("project_id is mandatory; no inference.")
         if not isinstance(repository_id,str) or not repository_id.strip() or len(repository_id)>100: raise PatchProposalBlocked("Explicit repository_id required.")
         if not isinstance(objective,str) or not objective.strip() or len(objective)>self.MAX_OBJECTIVE: raise PatchProposalBlocked("Objective must contain 1-2000 characters.")
+        if self.SECRET.search(objective): raise PatchProposalBlocked("Secret-like objective denied; nothing sent.")
         root,requested=self._scope(project_id,repository_id,allowed_paths)
         if self.base is None or self.model is None:
             return PatchProposal("unavailable","ollama_loopback_not_explicitly_configured",project_id,repository_id,objective.strip(),None,None,(),(),None,{},{"provider":"ollama","transport":"loopback","model":None,"scope":"explicit_project_allowlist"})
@@ -148,7 +178,8 @@ class ReadOnlyPatchProposalEngine:
             if not isinstance(rationale,str) or not rationale.strip() or len(rationale)>4000: raise PatchProposalBlocked("Bounded rationale required.")
             for label,value in (("risks",risks),("tests",tests)):
                 if not isinstance(value,list) or len(value)>20 or any(not isinstance(x,str) or len(x)>500 for x in value): raise PatchProposalBlocked(f"{label} must be a bounded string list.")
-            return PatchProposal("proposed",None,project_id,repository_id,objective.strip(),diff,rationale.strip(),tuple(risks),tuple(tests),base,hashes,{"provider":"ollama","model":self.model,"transport":"http_loopback","endpoint":self.base,"scope":"explicit_project_allowlist"})
+            if self.SECRET.search(diff) or self.SECRET.search(rationale) or any(self.SECRET.search(x) for x in risks+tests): raise PatchProposalBlocked("Secret-like model output denied.")
+            return PatchProposal("proposed",None,project_id,repository_id,objective.strip(),diff,rationale.strip(),tuple(risks),tuple(tests),base,hashes,{"provider":"ollama","model":self.model,"transport":"http_loopback","endpoint":self.base,"scope":"explicit_project_allowlist"},hashlib.sha256(diff.encode()).hexdigest())
         except PatchProposalBlocked: raise
         except Exception as exc:
             return PatchProposal("unavailable",type(exc).__name__+":"+str(exc)[:160],project_id,repository_id,objective.strip(),None,None,(),(),base,hashes,{"provider":"ollama","model":self.model,"transport":"http_loopback","endpoint":self.base})

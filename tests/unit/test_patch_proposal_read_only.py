@@ -79,3 +79,20 @@ def test_symlink_root_rejected(tmp_path):
     except OSError: pytest.skip("symlink unavailable")
     cfg["p"]["repo_root"]=str(link)
     with pytest.raises(PatchProposalBlocked,match="root symlinks"): ask(make(cfg))
+
+@pytest.mark.parametrize("url",["http://127.0.0.1","http://127.0.0.1:11434/evil","http://127.0.0.1:99999"])
+def test_endpoint_exact_loopback_port_and_path(tmp_path,url):
+    _,_,cfg=setup(tmp_path)
+    with pytest.raises(PatchProposalBlocked): ReadOnlyPatchProposalEngine(cfg,ollama_base_url=url,model="x")
+@pytest.mark.parametrize("content",['{"password": "hunter2secret"}\n','key="AKIAIOSFODNN7EXAMPLE"\n','x="github_pat_11ABCDEFG0abcdefghijklmnopqrstuvwxyz"\n'])
+def test_secret_variants_never_sent(tmp_path,content):
+    _,file,cfg=setup(tmp_path); file.write_text(content)
+    with pytest.raises(PatchProposalBlocked,match="secret-like"): ask(make(cfg))
+def test_trailing_garbage_and_mode_change_rejected(tmp_path):
+    _,_,cfg=setup(tmp_path)
+    for patch in (DIFF+"GARBAGE\n",DIFF.replace("--- a/","old mode 100644\nnew mode 100755\n--- a/")):
+        with pytest.raises(PatchProposalBlocked): ask(make(cfg,{"diff":patch,"rationale":"x","risks":[],"tests":[]}))
+def test_proposal_sha256(tmp_path):
+    import hashlib
+    _,_,cfg=setup(tmp_path); result=ask(make(cfg))
+    assert result.proposal_sha256==hashlib.sha256(DIFF.encode()).hexdigest()
