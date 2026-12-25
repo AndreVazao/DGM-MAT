@@ -35,6 +35,8 @@ class IsolatedRuntime:
         *,
         expected_proposal_sha256: str,
         expected_file_sha256: dict[str, str],
+        expected_source_root: str,
+        expected_destination: str,
     ) -> dict[str, Any]:
         """Run closed pytest paths against trusted in-memory #441 apply digests."""
         result = self.worktree_runtime.execute_in_isolated_copy(
@@ -42,6 +44,8 @@ class IsolatedRuntime:
             test_paths,
             expected_proposal_sha256=expected_proposal_sha256,
             expected_file_sha256=expected_file_sha256,
+            expected_source_root=expected_source_root,
+            expected_destination=expected_destination,
         )
         return asdict(result)
 
