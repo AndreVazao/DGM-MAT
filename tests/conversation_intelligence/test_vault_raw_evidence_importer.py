@@ -554,6 +554,11 @@ def test_classification_preview_and_apply_are_explicit_atomic_and_idempotent(tmp
     importer = VaultRawEvidenceImporter(root)
     importer.import_project("alpha")
     before_raw = importer.database_path.read_bytes()
+    with sqlite3.connect(importer.database_path) as db:
+        raw_before = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,timestamp,provenance_json "
+            "FROM raw_source_messages ORDER BY sequence"
+        ).fetchall()
     queue = importer.list_unclassified(project_id="alpha")
     by_message = {item["message_id"]: item["record_id"] for item in queue["items"]}
     pairs = [
@@ -576,9 +581,24 @@ def test_classification_preview_and_apply_are_explicit_atomic_and_idempotent(tmp
     assert applied["raw_sources_modified"] == 0
     assert applied["atomic"] is True
     assert importer.database_path.read_bytes() != before_raw
+    with sqlite3.connect(importer.database_path) as db:
+        raw_after = db.execute(
+            "SELECT source_sha256,conversation_id,message_id,author,message_text,timestamp,provenance_json "
+            "FROM raw_source_messages ORDER BY sequence"
+        ).fetchall()
+        audit = db.execute(
+            "SELECT operator_subject,classified_at,kind FROM raw_message_classifications "
+            "ORDER BY message_id"
+        ).fetchall()
+    assert raw_after == raw_before
+    assert len(audit) == 3
+    assert all(row[0] == "operator-42" and row[1] for row in audit)
+    assert {row[2] for row in audit} == {"user_intent", "ai_proposal", "user_decision"}
     raw_rows = importer.search(project_id="alpha", query="explicitly requests")
     assert raw_rows["count"] == 1
     assert raw_rows["items"][0]["source_sha256"] == digest
+
+    assert importer.list_unclassified(project_id="alpha")["count"] == 1
 
     repeat = importer.classify_record_batch(
         project_id="alpha", items=pairs, operator_subject="operator-42",
