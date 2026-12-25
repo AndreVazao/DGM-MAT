@@ -597,6 +597,21 @@ def _bound_execution_paths(project: dict[str, Any], proposal_id: str, execution)
 
 def _verify_recovery_manifest_binding(row, project: dict[str, Any], execution, manifest: dict[str, Any]) -> tuple[Path, Path, Path]:
     destination, evidence, source = _bound_execution_paths(project, row["proposal_id"], execution)
+    with _connect_read_only() as approval_db:
+        approval = approval_db.execute(
+            "SELECT proposal_sha256,base_sha256,context_sha256,project_id,repository_identity,operator_id,status FROM patch_approvals WHERE approval_id=?",
+            (row["approval_id"],),
+        ).fetchone()
+    if (
+        approval is None or approval["status"] != "CONSUMED"
+        or approval["proposal_sha256"] != row["proposal_sha256"]
+        or approval["base_sha256"] != row["base_sha256"]
+        or approval["context_sha256"] != row["context_sha256"]
+        or approval["project_id"] != row["project_id"]
+        or approval["repository_identity"] != row["repository_id"]
+        or approval["operator_id"] != row["operator_id"]
+    ):
+        raise ValueError("approval_consumption_ledger_not_verified")
     payload = _verified_payload(row)
     expected_hashes = payload.get("source_sha256")
     files = manifest.get("files")
@@ -619,6 +634,13 @@ def _verify_recovery_manifest_binding(row, project: dict[str, Any], execution, m
         item = files.get(relative)
         if not isinstance(item, dict) or item.get("before_sha256") != expected or item.get("backup") != "backup/" + relative:
             raise ValueError("recovery_manifest_file_binding_mismatch")
+        original = source
+        for part in Path(relative).parts:
+            original = original / part
+            if original.is_symlink():
+                raise ValueError("original_source_symlink")
+        if not original.is_file() or hashlib.sha256(original.read_bytes()).hexdigest() != expected:
+            raise ValueError("original_checkout_hash_changed")
     return destination, evidence, source
 
 

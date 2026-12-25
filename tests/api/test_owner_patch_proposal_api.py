@@ -425,6 +425,7 @@ def _seed_recovery_execution(client, owner, monkeypatch, tmp_path, status):
         (data["proposal_id"], status, str(destination), str(evidence),
          json.dumps(apply_result) if status in {"TESTING", "TEST_UNAVAILABLE"} else None),
     )
+    db.execute("UPDATE patch_approvals SET status='CONSUMED',consumed_at_utc='2026-12-25T00:00:00.000000Z' WHERE approval_id=?", (confirmed["approval_id"],))
     db.commit()
     db.close()
     copy_sha = hashlib.sha256(json.dumps(dict(sorted(final.items())), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
