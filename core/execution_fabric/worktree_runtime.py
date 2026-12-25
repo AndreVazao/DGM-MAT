@@ -283,3 +283,23 @@ class WorktreeRuntime:
         except Exception as exc:
             dgm_logger.error(f"WorktreeRuntime: Validation command refused or failed: {exc}")
             return None
+
+    def execute_in_isolated_copy(
+        self,
+        evidence_directory: str | Path,
+        test_paths: Sequence[str],
+    ):
+        """Run allowlisted pytest files only in a verified #441 applied copy.
+
+        This deliberately does not call execute_in_worktree(): Git worktrees
+        are not an OS network sandbox. Unsupported or unprovable isolation
+        returns network_isolation_unavailable without starting project tests.
+        """
+        from core.execution_fabric.isolated_copy_test_runner import IsolatedCopyTestRunner
+
+        runner = IsolatedCopyTestRunner(
+            timeout_seconds=self.command_timeout,
+            output_limit=self.output_limit,
+        )
+        return runner.run(evidence_directory, test_paths)
+
