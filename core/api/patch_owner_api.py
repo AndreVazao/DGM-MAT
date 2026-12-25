@@ -65,6 +65,8 @@ def _initialize() -> None:
                 occurred_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 reason_code TEXT NOT NULL DEFAULT '')""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_owner ON dgm_owner_patch_proposals(operator_id, created_at_utc)")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_binding
+                ON dgm_owner_patch_proposals(operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_events ON dgm_owner_patch_proposal_events(proposal_id, event_id)")
     except (OSError, sqlite3.Error, RuntimeError):
         raise HTTPException(status_code=503, detail="Proposal ledger unavailable; no operation was confirmed.") from None
@@ -122,11 +124,22 @@ def create_patch_proposal(body: ProposalCreate, request: Request):
     _initialize()
     try:
         with _connect() as db:
+            duplicate = db.execute("""SELECT proposal_id FROM dgm_owner_patch_proposals
+                WHERE operator_id=? AND project_id=? AND repository_id=?
+                AND proposal_sha256=? AND base_sha256=? AND context_sha256=?""",
+                (principal["subject"], body.project_id, body.repository_id,
+                 proposal.proposal_sha256, proposal.base_sha256, context_hash)).fetchone()
+            if duplicate is not None:
+                raise HTTPException(status_code=409, detail="Equivalent proposal already exists; duplicate request refused.")
             db.execute("""INSERT INTO dgm_owner_patch_proposals
                 (proposal_id,operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256,payload_json,status)
                 VALUES(?,?,?,?,?,?,?,?, 'PROPOSED')""",
                 (proposal_id, principal["subject"], body.project_id, body.repository_id, proposal.proposal_sha256, proposal.base_sha256, context_hash, json.dumps(payload, ensure_ascii=False, sort_keys=True)))
             _audit(db, proposal_id, principal["subject"], "PROPOSAL_SAVED")
+    except HTTPException:
+        raise
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Equivalent proposal already exists; duplicate request refused.") from None
     except (OSError, sqlite3.Error):
         raise HTTPException(status_code=503, detail="Proposal could not be durably saved; no confirmation was created.") from None
     return {"proposal_id": proposal_id, "status": "PROPOSED", "proposal_sha256": proposal.proposal_sha256, "base_sha256": proposal.base_sha256, "context_sha256": context_hash, "proposal": payload, "saved": True, "read_only": True, "applied": False}

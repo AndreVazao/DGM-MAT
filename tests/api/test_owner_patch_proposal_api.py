@@ -104,3 +104,12 @@ def test_http_host_allowlist_mismatch_is_rejected(owner_api,monkeypatch):
     monkeypatch.setattr(patch_owner_api,"ReadOnlyPatchProposalEngine",FakeEngine)
     response=client.post("/operator/patch-proposals",headers=owner,json={"project_id":"project-a","repository_id":"other-repo","objective":"Do not broaden scope","allowed_paths":["src/module.py"]})
     assert response.status_code==409
+
+
+def test_http_duplicate_proposal_request_is_rejected(owner_api,monkeypatch):
+    client,owner,_,_,_=owner_api
+    monkeypatch.setattr(patch_owner_api,"ReadOnlyPatchProposalEngine",FakeEngine)
+    first=create(client,owner)
+    assert first.status_code==201
+    duplicate=create(client,owner)
+    assert duplicate.status_code==409
