@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -54,7 +53,7 @@ for kind, limits in (
     try:
         resource.setrlimit(kind, limits)
     except (OSError, ValueError):
-        raise SystemExit(124)
+        raise SystemExit(125)
 exe = sys.argv[6]
 os.execve(exe, [exe, *sys.argv[7:]], os.environ)
 '''
@@ -246,10 +245,15 @@ class IsolatedCopyTestRunner:
             bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-pid",
             "--ro-bind", "/", "/", "--tmpfs", "/tmp",
         ]
-        for protected in (Path("/home"), Path("/root"), Path("/run")):
+        protected_paths = (
+            Path("/home"), Path("/root"), Path("/run"), Path("/etc/ssh"),
+            Path("/etc/ssl/private"), Path("/var/lib"), Path("/mnt"),
+            Path("/media"), Path("/srv"), Path.home(),
+        )
+        for protected in dict.fromkeys(protected_paths):
             if protected.exists() and protected.is_dir():
                 command.extend(["--tmpfs", str(protected)])
-        if not any(self._is_relative_to(source, p) for p in (Path("/home"), Path("/root"), Path("/run"), Path("/tmp"))):
+        if not any(self._is_relative_to(source, p) for p in (*protected_paths, Path("/tmp"))):
             command.extend(["--tmpfs", str(source)])
         command.extend([
             "--dir", "/tmp/dgm-isolated-copy",
@@ -396,11 +400,12 @@ class IsolatedCopyTestRunner:
             pytest_args = ["-m", "pytest", "-q", "-c", "/dev/null", "-p", "no:cacheprovider", "--disable-warnings", *selected]
             command = [*prefix, "exec", str(self.timeout_seconds + 2), str(16 * 1024 * 1024), "32", sys.executable, *pytest_args]
             code, stdout, stderr, truncated, duration = self._capture(command, copy)
-            status = "timed_out" if code == 124 else ("passed" if code == 0 else "failed")
+            status = "timed_out" if code == 124 else ("runner_error" if code == 125 else ("passed" if code == 0 else "failed"))
+            error_code = "resource_limits_unavailable" if code == 125 else None
             result = IsolatedTestRunResult(
                 status, proposal_sha, copy_sha, self._post_run_sha(copy, hashes),
                 selected, code, stdout, stderr, truncated, duration,
-                "linux_bwrap_net_pid_mount_namespaces_verified", None, None,
+                "linux_bwrap_net_pid_mount_namespaces_verified", None, error_code,
             )
         except IsolatedCopyRunnerError as exc:
             code = str(exc)
