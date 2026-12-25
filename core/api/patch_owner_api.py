@@ -1,0 +1,261 @@
+"""Local OPERATOR API for durable read-only patch proposals and exact-hash owner approval."""
+from __future__ import annotations
+import hashlib, json, os, sqlite3, uuid
+from pathlib import Path
+from typing import Any
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from core.development.patch_proposal import PatchProposalBlocked, ReadOnlyPatchProposalEngine
+from core.execution_fabric.content_addressed_approval_store import ContentAddressedApprovalStore, PatchApprovalAuthorizationError, PatchApprovalError, PatchApprovalStateError
+from core.execution_fabric.transactional_isolated_patch_applier import TransactionalIsolatedPatchApplier
+
+router = APIRouter(prefix="/operator/patch-proposals", tags=["operator-patch-proposals"])
+
+class ProposalCreate(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    repository_id: str = Field(min_length=1, max_length=100)
+    objective: str = Field(min_length=1, max_length=2000)
+    allowed_paths: list[str] = Field(min_length=1, max_length=10)
+    model_config = ConfigDict(extra="forbid")
+
+class OwnerConfirmation(BaseModel):
+    proposal_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    context_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_config = ConfigDict(extra="forbid")
+
+def _operator(request: Request) -> dict[str, Any]:
+    principal = getattr(request.state, "dgm_principal", None)
+    if not isinstance(principal, dict) or "operator" not in principal.get("scopes", ()) or not isinstance(principal.get("subject"), str) or not principal["subject"].strip():
+        raise HTTPException(status_code=403, detail="Authenticated OPERATOR principal required.")
+    return principal
+
+def _database_path(create_parent: bool = True) -> Path:
+    configured = os.getenv("DGM_OWNER_PATCH_DB_PATH")
+    if configured:
+        path = Path(configured).expanduser()
+    else:
+        from shared.config.settings import DB_PATH
+        path = Path(DB_PATH).expanduser()
+    if path.is_symlink() or path.parent.is_symlink():
+        raise RuntimeError("proposal_database_symlink_denied")
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+def _connect() -> sqlite3.Connection:
+    connection = sqlite3.connect(str(_database_path()), timeout=10.0)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=10000")
+    connection.execute("PRAGMA foreign_keys=ON")
+    return connection
+
+def _initialize() -> None:
+    try:
+        with _connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dgm_owner_patch_proposals (
+                proposal_id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                repository_id TEXT NOT NULL, proposal_sha256 TEXT NOT NULL CHECK(length(proposal_sha256)=64),
+                base_sha256 TEXT NOT NULL CHECK(length(base_sha256)=64), context_sha256 TEXT NOT NULL CHECK(length(context_sha256)=64),
+                payload_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('PROPOSED','CONFIRMED')),
+                approval_id TEXT, created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                confirmed_at_utc TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dgm_owner_patch_proposal_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                proposal_id TEXT NOT NULL REFERENCES dgm_owner_patch_proposals(proposal_id),
+                actor_id TEXT NOT NULL, event_type TEXT NOT NULL,
+                occurred_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                reason_code TEXT NOT NULL DEFAULT '')""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_owner ON dgm_owner_patch_proposals(operator_id, created_at_utc)")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_binding
+                ON dgm_owner_patch_proposals(operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256)""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_proposal_events ON dgm_owner_patch_proposal_events(proposal_id, event_id)")
+    except (OSError, sqlite3.Error, RuntimeError):
+        raise HTTPException(status_code=503, detail="Proposal ledger unavailable; no operation was confirmed.") from None
+
+def _allowlisted_projects() -> dict[str, dict[str, Any]]:
+    raw = os.getenv("DGM_PATCH_PROJECT_ALLOWLIST", "")
+    try:
+        projects = json.loads(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=503, detail="Host project allowlist is not configured as valid JSON.") from None
+    if not isinstance(projects, dict) or not projects:
+        raise HTTPException(status_code=503, detail="Host project allowlist is empty or unavailable.")
+    for project_id, config in projects.items():
+        if not isinstance(project_id, str) or not isinstance(config, dict) or not isinstance(config.get("repository_id"), str) or not isinstance(config.get("repo_root"), str) or not isinstance(config.get("files"), list):
+            raise HTTPException(status_code=503, detail="Host project allowlist entry is incomplete.")
+    return projects
+
+def _context_sha256(project_id: str, repository_id: str, objective: str, source_hashes: dict[str, str]) -> str:
+    # Must equal TransactionalIsolatedPatchApplier.context_sha256 exactly,
+    # otherwise a confirmed approval can never be consumed by the applier.
+    return TransactionalIsolatedPatchApplier.context_sha256(
+        project_id=project_id, repository_id=repository_id, source_sha256=source_hashes)
+
+def _audit(db: sqlite3.Connection, proposal_id: str, actor: str, event: str, reason: str = "") -> None:
+    db.execute("INSERT INTO dgm_owner_patch_proposal_events(proposal_id,actor_id,event_type,reason_code) VALUES(?,?,?,?)", (proposal_id, actor, event, reason[:120]))
+
+def _approval_store() -> ContentAddressedApprovalStore:
+    return ContentAddressedApprovalStore(_database_path())
+
+
+def _verified_payload(row) -> dict[str, Any]:
+    """Refuse to serve/confirm a stored payload whose hashes no longer match."""
+    try:
+        payload = json.loads(row["payload_json"])
+        diff = payload["diff"]; source = payload["source_sha256"]
+        ok = (
+            isinstance(payload, dict) and isinstance(diff, str) and isinstance(source, dict) and bool(source)
+            and payload.get("status") == "proposed" and payload.get("read_only") is True
+            and payload.get("applied") is False
+            and payload.get("project_id") == row["project_id"]
+            and payload.get("repository_id") == row["repository_id"]
+            and hashlib.sha256(diff.encode("utf-8")).hexdigest() == row["proposal_sha256"]
+            and payload.get("proposal_sha256") == row["proposal_sha256"]
+            and payload.get("base_sha256") == row["base_sha256"]
+            and hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == row["base_sha256"]
+            and _context_sha256(row["project_id"], row["repository_id"], "", source) == row["context_sha256"]
+        )
+    except Exception:
+        ok = False
+    if not ok:
+        raise HTTPException(status_code=503, detail="Stored proposal payload failed integrity verification; refused.")
+    return payload
+
+def _connect_read_only() -> sqlite3.Connection:
+    path = _database_path(create_parent=False)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+def _approval_audit_read_only(approval_id: str, operator_id: str) -> list[dict[str, Any]]:
+    try:
+        with _connect_read_only() as db:
+            owner = db.execute("SELECT operator_id FROM patch_approvals WHERE approval_id=?", (approval_id,)).fetchone()
+            if owner is None or owner["operator_id"] != operator_id:
+                return [{"status": "unavailable", "reason": "approval_audit_unavailable"}]
+            rows = db.execute("SELECT event_type,actor_id,occurred_at_utc,reason_code FROM patch_approval_events WHERE approval_id=? ORDER BY event_id", (approval_id,)).fetchall()
+            return [dict(r) for r in rows]
+    except (sqlite3.Error, HTTPException):
+        return [{"status": "unavailable", "reason": "approval_audit_unavailable"}]
+
+def _owned_proposal(db: sqlite3.Connection, proposal_id: str, operator_id: str):
+    row = db.execute("SELECT * FROM dgm_owner_patch_proposals WHERE proposal_id=? AND operator_id=?", (proposal_id, operator_id)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    return row
+
+@router.post("", status_code=201)
+def create_patch_proposal(body: ProposalCreate, request: Request):
+    principal = _operator(request)
+    projects = _allowlisted_projects()
+    if body.project_id not in projects:
+        raise HTTPException(status_code=403, detail="project_id is not present in the host allowlist.")
+    host_entry = projects[body.project_id]
+    if body.repository_id != host_entry["repository_id"]:
+        raise HTTPException(status_code=409, detail="repository_id does not match the host allowlist.")
+    try:
+        engine = ReadOnlyPatchProposalEngine(projects, ollama_base_url=os.getenv("DGM_PATCH_OLLAMA_URL"), model=os.getenv("DGM_PATCH_OLLAMA_MODEL"))
+        proposal = engine.propose(project_id=body.project_id, repository_id=body.repository_id, objective=body.objective, allowed_paths=body.allowed_paths)
+    except PatchProposalBlocked as exc:
+        raise HTTPException(status_code=422, detail=str(exc)[:240]) from None
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail={"status": "unavailable", "reason": type(exc).__name__}) from None
+    if proposal.status != "proposed" or not proposal.diff or not proposal.proposal_sha256 or not proposal.base_sha256:
+        raise HTTPException(status_code=503, detail={"status": "unavailable", "reason": proposal.reason or "proposal_engine_did_not_return_a_valid_proposal", "read_only": True, "saved": False})
+    payload = proposal.to_dict()
+    context_hash = _context_sha256(body.project_id, body.repository_id, body.objective, proposal.source_sha256)
+    proposal_id = "patch-proposal-" + uuid.uuid4().hex
+    _initialize()
+    try:
+        with _connect() as db:
+            duplicate = db.execute("""SELECT proposal_id FROM dgm_owner_patch_proposals
+                WHERE operator_id=? AND project_id=? AND repository_id=?
+                AND proposal_sha256=? AND base_sha256=? AND context_sha256=?""",
+                (principal["subject"], body.project_id, body.repository_id,
+                 proposal.proposal_sha256, proposal.base_sha256, context_hash)).fetchone()
+            if duplicate is not None:
+                _audit(db, duplicate["proposal_id"], principal["subject"], "PROPOSAL_REPLAY_REJECTED", "duplicate_binding")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Equivalent proposal already exists; duplicate request refused.")
+            db.execute("""INSERT INTO dgm_owner_patch_proposals
+                (proposal_id,operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256,payload_json,status)
+                VALUES(?,?,?,?,?,?,?,?, 'PROPOSED')""",
+                (proposal_id, principal["subject"], body.project_id, body.repository_id, proposal.proposal_sha256, proposal.base_sha256, context_hash, json.dumps(payload, ensure_ascii=False, sort_keys=True)))
+            _audit(db, proposal_id, principal["subject"], "PROPOSAL_SAVED")
+    except HTTPException:
+        raise
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Equivalent proposal already exists; duplicate request refused.") from None
+    except (OSError, sqlite3.Error):
+        raise HTTPException(status_code=503, detail="Proposal could not be durably saved; no confirmation was created.") from None
+    return {"proposal_id": proposal_id, "status": "PROPOSED", "proposal_sha256": proposal.proposal_sha256, "base_sha256": proposal.base_sha256, "context_sha256": context_hash, "proposal": payload, "saved": True, "read_only": True, "applied": False}
+
+@router.get("/{proposal_id}")
+def get_patch_proposal(proposal_id: str, request: Request):
+    principal = _operator(request)
+    try:
+        with _connect_read_only() as db:
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            events = db.execute("SELECT actor_id,event_type,occurred_at_utc,reason_code FROM dgm_owner_patch_proposal_events WHERE proposal_id=? ORDER BY event_id", (proposal_id,)).fetchall()
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=404, detail="Proposal not found.") from None
+    payload = _verified_payload(row)
+    approval_audit = _approval_audit_read_only(row["approval_id"], principal["subject"]) if row["approval_id"] else []
+    return {"proposal_id": row["proposal_id"], "status": row["status"], "proposal_sha256": row["proposal_sha256"], "base_sha256": row["base_sha256"], "context_sha256": row["context_sha256"], "proposal": payload, "approval_id": row["approval_id"], "audit": [dict(event) for event in events], "approval_audit": approval_audit, "applied": False, "execution_started": False}
+
+@router.get("/{proposal_id}/audit")
+def get_patch_proposal_audit(proposal_id: str, request: Request):
+    result = get_patch_proposal(proposal_id, request)
+    return {"proposal_id": proposal_id, "audit": result["audit"], "approval_audit": result["approval_audit"]}
+
+@router.post("/{proposal_id}/confirm", status_code=201)
+def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: Request):
+    principal = _operator(request)
+    _initialize()
+    try:
+        with _connect() as db:
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            if row["status"] != "PROPOSED":
+                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "replay")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Proposal is no longer pending; replay refused.")
+            expected = (row["proposal_sha256"], row["base_sha256"], row["context_sha256"])
+            supplied = (body.proposal_sha256, body.base_sha256, body.context_sha256)
+            if supplied != expected:
+                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "hash_mismatch")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Exact proposal/base/context hash mismatch.")
+            try:
+                _verified_payload(row)
+            except HTTPException:
+                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "payload_integrity")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Stored proposal payload failed integrity verification; confirmation refused.") from None
+            try:
+                approval = _approval_store().create(principal=principal, proposal_sha256=expected[0], base_sha256=expected[1], context_sha256=expected[2], project_id=row["project_id"], repository_identity=row["repository_id"])
+            except PatchApprovalAuthorizationError:
+                raise HTTPException(status_code=403, detail="Authenticated OPERATOR approval required.") from None
+            except PatchApprovalStateError:
+                raise HTTPException(status_code=409, detail="An equivalent pending approval already exists; replay refused.") from None
+            except PatchApprovalError:
+                raise HTTPException(status_code=503, detail="Approval could not be durably recorded.") from None
+            changed = db.execute("""UPDATE dgm_owner_patch_proposals
+                SET status='CONFIRMED',approval_id=?,confirmed_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE proposal_id=? AND operator_id=? AND status='PROPOSED'""", (approval.approval_id, proposal_id, principal["subject"])).rowcount
+            if changed != 1:
+                try:
+                    _approval_store().revoke(approval.approval_id, principal=principal)
+                except Exception:
+                    pass
+                raise HTTPException(status_code=409, detail="Proposal state changed during confirmation; replay refused.")
+            _audit(db, proposal_id, principal["subject"], "OWNER_CONFIRMED")
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Proposal confirmation ledger unavailable.") from None
+    return {"proposal_id": proposal_id, "status": "CONFIRMED", "approval_id": approval.approval_id, "approval_status": approval.status, "confirmed_hashes": {"proposal_sha256": approval.proposal_sha256, "base_sha256": approval.base_sha256, "context_sha256": approval.context_sha256}, "applied": False, "execution_started": False}

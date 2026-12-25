@@ -30,6 +30,7 @@ from core.api.browser_consult_api import router as browser_consult_router
 from core.api.repository_learning_api import router as repository_learning_router
 from core.api.auto_help_api import router as auto_help_router
 from core.api.conversation_archive_api import router as conversation_archive_router
+from core.api.patch_owner_api import router as patch_owner_router
 from core.api.local_auth_api import (
     router as local_auth_router,
     session_manager,
@@ -75,6 +76,7 @@ app.include_router(repository_learning_router)
 app.include_router(auto_help_router)
 app.include_router(conversation_archive_router)
 app.include_router(local_auth_router)
+app.include_router(patch_owner_router)
 
 
 @app.get("/health")
