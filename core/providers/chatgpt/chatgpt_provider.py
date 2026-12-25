@@ -18,6 +18,13 @@ class ChatGPTProvider(ProviderBase):
         self.health_metrics["status"] = "unavailable"
         self.health_metrics["last_error_code"] = "TRANSPORT_NOT_IMPLEMENTED"
 
+    def authenticate(self) -> bool:
+        """Authentication is unavailable until a verifiable, user-authorized session adapter exists."""
+        self.availability_reason = "session_verification_not_implemented"
+        self.health_metrics["status"] = "unavailable"
+        self.health_metrics["last_error_code"] = "SESSION_VERIFICATION_NOT_IMPLEMENTED"
+        return False
+
     async def chat(self, messages: List[Dict[str, str]], **kwargs) -> str:
         raise ProviderUnavailableError(
             "ChatGPT has no implemented execution transport; no request was sent."
