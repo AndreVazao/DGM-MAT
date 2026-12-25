@@ -492,7 +492,7 @@ def _multi_message_source(root, project="alpha", name="review.json"):
         "provider": "claude",
         "conversation_id": "review-conversation",
         "messages": [
-            {"message_id": "user-1", "role": "user", "content": "The user explicitly requests the first change.", "sequence": 0},
+            {"message_id": "user-1", "role": "user", "content": "The user explicitly requests the first change in " + project + ".", "sequence": 0},
             {"message_id": "assistant-1", "role": "assistant", "content": "I propose the second change.", "sequence": 1},
             {"message_id": "unknown-1", "role": "unknown", "content": "Speaker not known.", "sequence": 2},
             {"message_id": "user-2", "role": "user", "content": "The operator confirms the final choice.", "sequence": 3},
