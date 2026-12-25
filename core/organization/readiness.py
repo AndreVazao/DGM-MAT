@@ -147,6 +147,7 @@ def build_office_readiness_snapshot(
             "supervisor_id": agent.supervisor_id, "memory_scope": agent.memory_scope,
             "declared_execution_maturity": str(metadata.get("execution_maturity") or "ROLE_DEFINED_ONLY"),
             "activation_blocker": str(metadata.get("activation_blocker") or ""),
+            "activity_state": "unknown",
             **evaluated, "execution_maturity": evaluated["state"],
         })
     state_counts = Counter(item["state"] for item in agents)
