@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -60,7 +61,9 @@ def make_applied_copy(tmp_path: Path):
     manifest = {
         "schema_version": 1, "status": "APPLIED", "approval_id": "approval-test",
         "proposal_sha256": "a" * 64, "source_root": str(original),
-        "destination": str(copy), "final_sha256": hashes, "changed_files": ["src/module.py"],
+        "destination": str(copy),
+        "destination_identity": {"device": copy.stat().st_dev, "inode": copy.stat().st_ino},
+        "final_sha256": hashes, "changed_files": ["src/module.py"],
     }
     (evidence / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return original, copy, evidence, hashes
@@ -121,6 +124,32 @@ def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
     result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
     assert result.status == "refused"
     assert result.error_code == "copy_contains_symlink"
+
+
+def test_runner_rejects_hardlinked_copy_files(tmp_path):
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    target = copy / "tests/test_sample.py"
+    external = tmp_path / "outside-copy-hardlink.txt"
+    external.write_bytes(target.read_bytes())
+    target.unlink()
+    try:
+        os.link(external, target)
+    except OSError:
+        pytest.skip("Hardlink creation is not permitted on this host")
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
+    assert result.status == "refused"
+    assert result.error_code == "copy_file_hardlink_denied"
+
+
+def test_runner_rejects_replaced_copy_directory_identity(tmp_path):
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    path = evidence / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["destination_identity"]["inode"] += 1
+    path.write_text(json.dumps(manifest))
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
+    assert result.status == "refused"
+    assert result.error_code == "copy_directory_identity_mismatch"
 
 
 def test_unavailable_platform_never_launches_project_tests(tmp_path, monkeypatch):
