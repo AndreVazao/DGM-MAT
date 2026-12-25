@@ -218,16 +218,16 @@ def get_patch_proposal(proposal_id: str, request: Request):
         with _connect_read_only() as db:
             row = _owned_proposal(db, proposal_id, principal["subject"])
             events = db.execute("SELECT actor_id,event_type,occurred_at_utc,reason_code FROM dgm_owner_patch_proposal_events WHERE proposal_id=? ORDER BY event_id", (proposal_id,)).fetchall()
+            try:
+                execution = db.execute("SELECT * FROM dgm_owner_patch_executions WHERE proposal_id=?", (proposal_id,)).fetchone()
+            except sqlite3.Error:
+                execution = None
     except HTTPException:
         raise
     except sqlite3.Error:
         raise HTTPException(status_code=404, detail="Proposal not found.") from None
     payload = _verified_payload(row)
     approval_audit = _approval_audit_read_only(row["approval_id"], principal["subject"]) if row["approval_id"] else []
-    try:
-        execution = db.execute("SELECT * FROM dgm_owner_patch_executions WHERE proposal_id=?", (proposal_id,)).fetchone()
-    except sqlite3.Error:
-        execution = None
     execution_data = dict(execution) if execution is not None else None
     if execution_data:
         for key in ("apply_result_json", "test_result_json"):
@@ -289,17 +289,27 @@ def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: R
     return {"proposal_id": proposal_id, "status": "CONFIRMED", "approval_id": approval.approval_id, "approval_status": approval.status, "confirmed_hashes": {"proposal_sha256": approval.proposal_sha256, "base_sha256": approval.base_sha256, "context_sha256": approval.context_sha256}, "applied": False, "execution_started": False}
 
 
+def _strict_allowlisted_directory(value: str) -> Path:
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    cursor = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("symlink_component")
+    return raw.resolve(strict=True)
+
+
 def _execution_roots(project: dict[str, Any], source_root: str) -> tuple[Path, Path]:
     destination_value = project.get("destination_root")
     evidence_value = project.get("evidence_root")
     if not isinstance(destination_value, str) or not isinstance(evidence_value, str):
         raise HTTPException(status_code=503, detail="Destination/evidence roots are not configured in the host allowlist.")
     try:
-        destination_root = Path(destination_value).expanduser().resolve(strict=True)
-        evidence_root = Path(evidence_value).expanduser().resolve(strict=True)
-        source = Path(source_root).expanduser().resolve(strict=True)
-        if any(Path(v).expanduser().is_symlink() for v in (destination_value, evidence_value, source_root)):
-            raise ValueError("symlink")
+        destination_root = _strict_allowlisted_directory(destination_value)
+        evidence_root = _strict_allowlisted_directory(evidence_value)
+        source = _strict_allowlisted_directory(source_root)
         if not destination_root.is_dir() or not evidence_root.is_dir() or not source.is_dir():
             raise ValueError("not_directory")
         if destination_root == evidence_root or destination_root in evidence_root.parents or evidence_root in destination_root.parents:
@@ -403,6 +413,8 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
         execution_status = "ROLLED_BACK"
     elif result_data.get("rollback_verified") is False:
         execution_status = "ROLLBACK_FAILED"
+    elif status == "approval_consumed_interrupted_recovery_required":
+        execution_status = "RECOVERY_REQUIRED"
     elif status == "rejected_before_consumption":
         execution_status = "REJECTED"
     else:
