@@ -114,7 +114,10 @@ def test_runner_rejects_symlink_and_file_set_drift(tmp_path):
     _, copy, evidence, hashes = make_applied_copy(tmp_path)
     path = copy / "tests/test_sample.py"
     path.unlink()
-    path.symlink_to(copy / "src/module.py")
+    try:
+        path.symlink_to(copy / "src/module.py")
+    except OSError:
+        pytest.skip("Symlink creation is not permitted on this host")
     result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"])
     assert result.status == "refused"
     assert result.error_code == "copy_contains_symlink"
