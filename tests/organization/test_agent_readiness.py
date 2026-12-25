@@ -30,8 +30,8 @@ def test_readonly_roster_without_allowlist_never_marks_repository_agents_ready(t
     registry = bootstrap_full_office(AgentRegistry())
     runtime = WorkerRuntime(InternalMessageBus())
     tasks = OrganizationTaskManager()
-    before = registry.snapshot()
     registration = register_configured_readonly_workers(runtime, environ={}, registry=registry)
+    before = registry.snapshot()
     roster = _snapshot(registry, runtime, tasks, registration)
     by_id = {item["agent_id"]: item for item in roster["agents"]}
     for agent_id in (
@@ -41,7 +41,7 @@ def test_readonly_roster_without_allowlist_never_marks_repository_agents_ready(t
         assert by_id[agent_id]["state"] == "ROLE_DEFINED_ONLY"
         assert {"no_registered_handler", "not_configured", "no_task_evidence"}.issubset(by_id[agent_id]["reasons"])
     assert roster["read_only"] is True
-    assert registry.snapshot() != before  # existing registration gate only keeps profiles OFFLINE
+    assert registry.snapshot() == before  # roster serialization itself is read-only
 
 
 def test_readonly_roster_with_allowlist_reports_only_qualified_handlers_ready(tmp_path):
@@ -132,3 +132,36 @@ def test_missing_permission_blocks_otherwise_compatible_handler():
         assert exc.reason == "missing_permission"
     else:
         raise AssertionError("A task must not be delegated without its exact permission.")
+
+
+
+def test_task_validated_requires_durable_completed_receipt(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    registry = bootstrap_full_office(AgentRegistry())
+    bus = InternalMessageBus(tmp_path / "tasks.sqlite3")
+    runtime = WorkerRuntime(bus)
+    tasks = OrganizationTaskManager(bus)
+    registration = register_configured_readonly_workers(
+        runtime, environ=_configuration(workspace), registry=registry,
+    )
+    task = Task(
+        "task:durable-validation", "Inventory", "mission:test", "Durable proof",
+        metadata={"required_skills": ["file-inventory"]},
+    )
+    tasks.create(task)
+    tasks.assign(task.task_id, "agent:repository-cartographer")
+    tasks.complete_with_result(
+        task.task_id, result={"status": "COMPLETED_READ_ONLY"},
+        message_id="msg:durable-validation",
+    )
+    roster = _snapshot(registry, runtime, tasks, registration)
+    cartographer = next(
+        item for item in roster["agents"]
+        if item["agent_id"] == "agent:repository-cartographer"
+    )
+    assert cartographer["state"] == "TASK_VALIDATED"
+    assert cartographer["task_evidence"]["task_id"] == task.task_id
+    assert cartographer["task_evidence"]["message_id"] == "msg:durable-validation"
+    assert len(cartographer["task_evidence"]["result_sha256"]) == 64
+    bus.close()
