@@ -164,7 +164,7 @@ def test_pass_fail_timeout_result_binding_and_output_redaction(tmp_path, monkeyp
 
 
 def test_runner_requires_the_trusted_in_memory_apply_hashes(tmp_path):
-    _, _, evidence, hashes = make_applied_copy(tmp_path)
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
     altered = dict(hashes)
     altered["src/module.py"] = "0" * 64
     result = run(IsolatedCopyTestRunner(), evidence, altered, ["tests/test_sample.py"], original, copy)
