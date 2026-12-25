@@ -231,3 +231,38 @@ def test_message_count_and_character_limits_fail_before_database_writes(tmp_path
             operator_subject="operator",
         )
     assert not vault.database_path.exists()
+
+
+def test_markers_inside_code_fences_are_body_not_turns(tmp_path, monkeypatch):
+    importer, vault, source = _setup(tmp_path, monkeypatch)
+    source.write_text(
+        "User: example\n```\nAssistant: quoted code\n```\nAssistant: real reply\n",
+        encoding="utf-8",
+    )
+    importer.import_file(source_path=str(source), project_id="alpha", provider="claude", operator_subject="op")
+    rows = _rows(vault)
+    assert [row[6] for row in rows] == ["user", "assistant"]
+    assert "Assistant: quoted code" in rows[0][7]
+    assert rows[1][7] == "real reply"
+
+
+def test_later_h1_is_body_and_empty_marked_turn_is_preserved(tmp_path, monkeypatch):
+    importer, vault, source = _setup(tmp_path, monkeypatch)
+    source.write_text("User:\nAssistant: reply\n# Later heading\nmore\n", encoding="utf-8")
+    result = importer.import_file(source_path=str(source), project_id="alpha", provider="other", operator_subject="op")
+    rows = _rows(vault)
+    assert result["title"] is None
+    assert [row[6] for row in rows] == ["user", "assistant"]
+    assert rows[0][7] == ""
+    assert "# Later heading" in rows[1][7]
+
+
+def test_invalid_json_timestamp_and_all_empty_messages_fail_before_writes(tmp_path, monkeypatch):
+    importer, vault, source = _setup(tmp_path, monkeypatch, "bad.json")
+    source.write_text(json.dumps({"messages": [{"text": "x", "timestamp": "yesterday"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="ISO-8601"):
+        importer.import_file(source_path=str(source), project_id="alpha", provider="other", operator_subject="op")
+    source.write_text(json.dumps({"messages": [{"text": ""}, {"text": "  "}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="no importable"):
+        importer.import_file(source_path=str(source), project_id="alpha", provider="other", operator_subject="op")
+    assert not vault.database_path.exists()

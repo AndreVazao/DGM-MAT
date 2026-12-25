@@ -115,28 +115,47 @@ def _markdown_messages(text: str) -> tuple[list[dict[str, Any]], str | None]:
     lines = text.splitlines()
     title = None
     title_line_index = None
+    # Only an H1 as the first non-empty line is document metadata. A later
+    # heading is message body and must be preserved, never silently removed.
     for index, line in enumerate(lines):
+        if not line.strip():
+            continue
         match = re.match(r"^#\s+(.+?)\s*#*\s*$", line)
         if match:
             title = match.group(1).strip()[:500] or None
             title_line_index = index
-            break
+        break
     messages: list[dict[str, Any]] = []
     current_role: str | None = None
     current_lines: list[str] = []
     found_marker = False
+    fence_char: str | None = None
+    fence_len = 0
 
     def flush() -> None:
         nonlocal current_lines
         body = "\n".join(current_lines).strip("\n")
-        if body.strip():
+        # Preserve an explicitly marked turn even when empty; unmarked
+        # preamble is kept only when it carries actual text.
+        if body.strip() or current_role is not None:
             messages.append({"role": current_role, "text": body})
         current_lines = []
 
     for index, line in enumerate(lines):
         if index == title_line_index:
             continue
-        match = _ROLE_MARKER.match(line)
+        fence = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+        if fence:
+            marker = fence.group(1)
+            if fence_char is None:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = None, 0
+            current_lines.append(line)
+            continue
+        # A speaker marker inside a fenced code block is quoted content,
+        # not a turn boundary; attributing it would guess authorship.
+        match = _ROLE_MARKER.match(line) if fence_char is None else None
         if match:
             found_marker = True
             flush()
@@ -150,7 +169,9 @@ def _markdown_messages(text: str) -> tuple[list[dict[str, Any]], str | None]:
         return messages, title
     # Without an explicit speaker marker, preserve the complete file as one
     # message and never infer who authored it.
-    return ([{"role": None, "text": text}] if text else []), title
+    body_lines = [line for index, line in enumerate(lines) if index != title_line_index]
+    body = "\n".join(body_lines)
+    return ([{"role": None, "text": body}] if body.strip() else []), title
 
 def _parse_transcript(raw: bytes, suffix: str, operator_conversation_id: str | None,
                       operator_title: str | None) -> tuple[str, str | None, list[dict[str, Any]], str]:
@@ -203,14 +224,21 @@ def _parse_transcript(raw: bytes, suffix: str, operator_conversation_id: str | N
             if role is not None and (not isinstance(role, str) or not role.strip() or len(role) > 100):
                 raise ValueError("Explicit transcript role must be a non-empty string up to 100 characters")
             timestamp = item.get("timestamp") if "timestamp" in item else None
-            if timestamp is not None and (not isinstance(timestamp, str) or len(timestamp) > 128):
-                raise ValueError("Explicit transcript timestamp must be a string up to 128 characters")
+            if timestamp is not None:
+                if not isinstance(timestamp, str) or len(timestamp) > 128:
+                    raise ValueError("Explicit transcript timestamp must be a string up to 128 characters")
+                timestamp = timestamp.strip() or None
+                if timestamp is not None:
+                    try:
+                        datetime.fromisoformat(timestamp.replace("Z", "+00:00").replace("z", "+00:00"))
+                    except ValueError as exc:
+                        raise ValueError("Explicit transcript timestamp must be ISO-8601") from exc
             messages.append({"role": role.strip().casefold() if role else None, "text": body, "timestamp": timestamp})
     else:
         messages, file_title = _markdown_messages(text)
         if title is None:
             title = file_title
-    if not messages:
+    if not messages or not any(message["text"].strip() for message in messages):
         raise ValueError("Transcript contains no importable messages")
     if len(messages) > _MAX_MESSAGES:
         raise ValueError("Transcript exceeds the 5000-message limit")
