@@ -607,13 +607,6 @@ class TransactionalIsolatedPatchApplier:
             _write_manifest(evidence_path, manifest)
             inject("after_approval_consumed", None)
 
-            _safe_new_directory(destination_path)
-            destination_stat = destination_path.stat()
-            manifest["destination_identity"] = {
-                "device": int(destination_stat.st_dev),
-                "inode": int(destination_stat.st_ino),
-            }
-            _write_manifest(evidence_path, manifest)
             backup_root = evidence_path / "backup"
             backup_root.mkdir(mode=0o700)
             _fsync_directory(evidence_path)
@@ -633,6 +626,12 @@ class TransactionalIsolatedPatchApplier:
                     raise PatchValidationError("source_changed_after_backup")
 
             _write_new_file(evidence_path / "proposal.diff", diff.encode("utf-8"), 0o600)
+            _safe_new_directory(destination_path)
+            destination_stat = destination_path.stat()
+            manifest["destination_identity"] = {
+                "device": int(destination_stat.st_dev),
+                "inode": int(destination_stat.st_ino),
+            }
             manifest["status"] = "COPYING"
             _write_manifest(evidence_path, manifest)
             for relative in sorted(source_bytes):
