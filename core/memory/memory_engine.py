@@ -53,15 +53,16 @@ class MemoryEngine:
             "timestamp": timestamp,
             "content": content,
         }
-        serialized = self._json(record)
+        serialized = json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        if len(serialized) > 100_000:
+            raise ValueError("serialized memory record exceeds the 100000-character searchable-record limit")
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         filename = f"{domain}_{memory_id}.json"
         path = self.storage.get_path("memory", filename)
         temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
         try:
             with temporary.open("x", encoding="utf-8", newline="") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False))
-                stream.write("\n")
+                stream.write(serialized)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
