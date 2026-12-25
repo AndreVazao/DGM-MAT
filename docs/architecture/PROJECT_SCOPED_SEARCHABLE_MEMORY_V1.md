@@ -66,3 +66,19 @@ The importer snapshots the source read-only and computes SHA-256 over the origin
 Messages are inserted only into the existing project-scoped raw evidence store. Original conversation/message IDs, mapping/list order, role and timestamps are retained; the serialized original message object remains the raw message body. Provenance records the original export SHA-256, project, conversation/message IDs and order. The classification is `raw_unclassified`, kind is null and verified is false. No RecoveryLedger archive, typed knowledge, classification row or verified fact is created. The import is idempotent for the same export digest in the same project; the same digest already bound to another project rejects the transaction without inserting records. Search visibility is exclusively through the project's unified memory search.
 
 No provider session, credentials, network request, cloud service or paid service is used.
+
+
+## ChatGPT export: preview and explicit conversation selection
+
+The local ChatGPT export flow is operator-driven in two steps:
+
+1. \`GET /runtime/conversations/chatgpt-export/preview\` snapshots an allowlisted JSON/ZIP export and returns a bounded page of conversation metadata only: conversation ID, optional human-readable title, message count, and conversation timestamps. The preview never assigns a project; titles are display-only and are never interpreted as project identifiers.
+2. \`POST /runtime/conversations/chatgpt-export/raw-import\` requires an explicit canonical \`project_id\` and a non-empty, duplicate-free list of up to 100 conversation IDs chosen from the preview.
+
+Import reads the complete top-level JSON array incrementally so malformed trailing data and duplicate conversation IDs are rejected before evidence-store writes. Only selected conversations are converted to raw messages. The \`mapping\` representation is chronologically ordered by numeric message timestamp and message ID tie-break; the \`messages\` list retains its original order. Message sequence restarts at zero within each conversation.
+
+The importer stages selected messages in a temporary SQLite database, using batches of at most 100 records and a per-conversation ceiling of 5,000 messages. The selected-conversation ceiling is 100; the existing source-file and ZIP safety ceilings remain unchanged. After the entire export has parsed and every selected ID has been found, all destination writes occur in one SQLite \`BEGIN IMMEDIATE\` transaction. A malformed export, invalid/duplicate/missing selection, or cross-project source-digest conflict therefore cannot leave partial raw evidence. The staging database is temporary and is removed when the operation exits.
+
+Repeated imports of the same source digest into the same project are idempotent per conversation/message. The same source digest cannot be assigned to a different project. Additional conversation subsets from the same export may be added later to the same project.
+
+Only raw evidence rows are written. Records remain \`raw_unclassified\`, with no semantic \`kind\` and \`verified=false\`; unified search remains scoped to the explicitly selected project. The preview and import endpoints both require OPERATOR scope, and local path allowlist, symlink rejection, and ZIP traversal/size protections remain in force.
