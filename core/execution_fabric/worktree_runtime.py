@@ -288,6 +288,9 @@ class WorktreeRuntime:
         self,
         evidence_directory: str | Path,
         test_paths: Sequence[str],
+        *,
+        expected_proposal_sha256: str,
+        expected_file_sha256: dict[str, str],
     ):
         """Run allowlisted pytest files only in a verified #441 applied copy.
 
@@ -301,5 +304,10 @@ class WorktreeRuntime:
             timeout_seconds=self.command_timeout,
             output_limit=self.output_limit,
         )
-        return runner.run(evidence_directory, test_paths)
+        return runner.run(
+            evidence_directory,
+            test_paths,
+            expected_proposal_sha256=expected_proposal_sha256,
+            expected_file_sha256=expected_file_sha256,
+        )
 
