@@ -129,7 +129,13 @@ class IsolatedCopyTestRunner:
         self.timeout_seconds = max(5, min(int(timeout_seconds), 300))
         self.output_limit = max(2048, min(int(output_limit), MAX_OUTPUT))
 
-    def _load_copy(self, evidence_directory: str | Path, test_paths: Sequence[str]):
+    def _load_copy(
+        self,
+        evidence_directory: str | Path,
+        test_paths: Sequence[str],
+        expected_proposal_sha256: str,
+        expected_file_sha256: dict[str, str],
+    ):
         evidence = Path(evidence_directory).expanduser()
         if evidence.is_symlink() or not evidence.is_dir():
             raise IsolatedCopyRunnerError("evidence_directory_invalid")
@@ -146,8 +152,13 @@ class IsolatedCopyTestRunner:
         proposal_sha = manifest.get("proposal_sha256")
         hashes = manifest.get("final_sha256")
         source_value, copy_value = manifest.get("source_root"), manifest.get("destination")
-        if not isinstance(proposal_sha, str) or not SHA.fullmatch(proposal_sha):
-            raise IsolatedCopyRunnerError("proposal_digest_invalid")
+        if (
+            not isinstance(proposal_sha, str) or not SHA.fullmatch(proposal_sha)
+            or not isinstance(expected_proposal_sha256, str)
+            or not SHA.fullmatch(expected_proposal_sha256)
+            or proposal_sha != expected_proposal_sha256
+        ):
+            raise IsolatedCopyRunnerError("proposal_digest_mismatch")
         if not isinstance(hashes, dict) or not hashes or not isinstance(source_value, str) or not isinstance(copy_value, str):
             raise IsolatedCopyRunnerError("applied_manifest_incomplete")
         source_raw, copy_raw = Path(source_value), Path(copy_value)
@@ -199,6 +210,11 @@ class IsolatedCopyTestRunner:
         for relative, expected in normalized.items():
             if _sha(_regular_file(copy, relative).read_bytes()) != expected:
                 raise IsolatedCopyRunnerError("copy_sha256_mismatch")
+        if not isinstance(expected_file_sha256, dict) or not expected_file_sha256:
+            raise IsolatedCopyRunnerError("trusted_apply_hashes_missing")
+        trusted_hashes = dict(expected_file_sha256)
+        if trusted_hashes != normalized:
+            raise IsolatedCopyRunnerError("manifest_not_bound_to_apply_result")
         selected = tuple(sorted({_safe_test_path(p) for p in test_paths}))
         if not selected or len(selected) > 12 or len(selected) != len(test_paths):
             raise IsolatedCopyRunnerError("test_path_set_invalid")
@@ -335,14 +351,22 @@ class IsolatedCopyTestRunner:
             return None
         return _sha(_canonical(dict(sorted(current.items()))))
 
-    def run(self, evidence_directory: str | Path, test_paths: Sequence[str]) -> IsolatedTestRunResult:
+    def run(
+        self,
+        evidence_directory: str | Path,
+        test_paths: Sequence[str],
+        *,
+        expected_proposal_sha256: str,
+        expected_file_sha256: dict[str, str],
+    ) -> IsolatedTestRunResult:
+        """Run only against hashes supplied from the in-memory apply result."""
         started = time.monotonic()
         evidence = None
         proposal_sha = copy_sha = ""
         selected: tuple[str, ...] = ()
         try:
             evidence, copy, source, proposal_sha, hashes, selected, copy_sha = self._load_copy(
-                evidence_directory, test_paths
+                evidence_directory, test_paths, expected_proposal_sha256, expected_file_sha256
             )
             if sys.platform != "linux":
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
