@@ -55,3 +55,14 @@ Quando a mesma mensagem existe como raw e como classificação explícita, a ver
 A ordenação é determinística: número de tokens correspondentes descendente, seguido de kind, categoria, store e identidade do registo. As stores de conhecimento tipado e a pré-visualização raw contribuem no máximo 50 candidatos; as classificações explícitas são paginadas integralmente para resolver kinds e deduplicação. O resultado final nunca excede 50. A resposta inclui o estado de cada store; bases ausentes, índices por inicializar e stores indisponíveis são distinguidos. Falhas de leitura nunca são omitidas silenciosamente e podem produzir `partial_store_unavailable` ou `store_unavailable`.
 
 A rota é `LOCAL_CLIENT`: exige sessão autenticada local (ou scope superior que inclua `local-client`), é GET não mutante e não contacta rede, providers ou serviços externos.
+
+
+## Operator-selected ChatGPT export as raw project evidence
+
+The OPERATOR-only `POST /runtime/conversations/chatgpt-export/raw-import` endpoint accepts an explicit `project_id` and an absolute local `source_path`. The path must be inside one of the directories configured in `DGM_CHATGPT_EXPORT_IMPORT_ROOTS` (platform path-list separator); symlink components and non-regular files are rejected. The selected file must be `conversations.json` or a ZIP containing exactly one member with that basename.
+
+The importer snapshots the source read-only and computes SHA-256 over the original selected file (the complete ZIP digest for ZIP input). It validates the full JSON export before opening the raw-evidence write transaction. ZIP validation rejects traversal/absolute paths, symlinks and special files, encrypted entries, duplicate member paths, more than 256 entries, aggregate uncompressed content above 512 MiB, members above 256 MiB and compression ratios above 100:1. Only the unique conversations.json member is streamed to private temporary staging; arbitrary ZIP members are never extracted.
+
+Messages are inserted only into the existing project-scoped raw evidence store. Original conversation/message IDs, mapping/list order, role and timestamps are retained; the serialized original message object remains the raw message body. Provenance records the original export SHA-256, project, conversation/message IDs and order. The classification is `raw_unclassified`, kind is null and verified is false. No RecoveryLedger archive, typed knowledge, classification row or verified fact is created. The import is idempotent for the same export digest in the same project; the same digest already bound to another project rejects the transaction without inserting records. Search visibility is exclusively through the project's unified memory search.
+
+No provider session, credentials, network request, cloud service or paid service is used.
