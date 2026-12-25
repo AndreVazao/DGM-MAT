@@ -10,6 +10,7 @@ from core.execution_fabric.content_addressed_approval_store import (
     PatchApprovalStateError,
 )
 from core.execution_fabric.transactional_isolated_patch_applier import (
+    SimulatedProcessInterruption,
     TransactionalIsolatedPatchApplier,
 )
 
@@ -271,3 +272,36 @@ def test_failure_during_backup_never_starts_patch_write(tmp_path):
     manifest = json.loads((tmp_path / "evidence/manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "FAILED_BEFORE_APPLY"
     assert not (tmp_path / "isolated-copy").exists()
+
+
+
+def test_hard_interruption_leaves_durable_journal_for_explicit_recovery(tmp_path):
+    source, proposal, store, approval, allowlist = setup(tmp_path)
+    original = {
+        "src/a.txt": (source / "src/a.txt").read_bytes(),
+        "src/b.txt": (source / "src/b.txt").read_bytes(),
+    }
+
+    def interrupt_after_first_file(stage, relative):
+        if stage == "after_patch_file" and relative == "src/a.txt":
+            raise SimulatedProcessInterruption()
+
+    interrupted = apply(
+        tmp_path, source, proposal, store, approval, allowlist,
+        fault_hook=interrupt_after_first_file,
+    )
+
+    assert interrupted.status == "approval_consumed_interrupted_recovery_required"
+    assert interrupted.approval_consumed is True
+    assert interrupted.rollback_verified is None
+    manifest_before = json.loads((tmp_path / "evidence/manifest.json").read_text(encoding="utf-8"))
+    assert manifest_before["status"] == "APPLYING"
+
+    recovered = TransactionalIsolatedPatchApplier.recover_interrupted(tmp_path / "evidence")
+
+    assert recovered.status == "recovered_rollback"
+    assert recovered.rollback_verified is True
+    assert {path: (tmp_path / "isolated-copy" / path).read_bytes() for path in original} == original
+    assert {path: (source / path).read_bytes() for path in original} == original
+    manifest_after = json.loads((tmp_path / "evidence/manifest.json").read_text(encoding="utf-8"))
+    assert manifest_after["status"] == "ROLLED_BACK"
