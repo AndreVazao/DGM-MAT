@@ -131,6 +131,22 @@ def test_runner_refuses_copy_not_marked_applied(tmp_path):
     assert result.exit_code is None
 
 
+def test_runner_requires_complete_durable_backup(tmp_path):
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    (evidence / "backup" / "src/module.py").unlink()
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
+    assert result.status == "refused"
+    assert result.error_code == "backup_file_set_mismatch"
+
+
+def test_runner_refuses_if_original_checkout_changed_after_apply(tmp_path):
+    original, copy, evidence, hashes = make_applied_copy(tmp_path)
+    (original / "src/module.py").write_text("VALUE = 99\n", encoding="utf-8")
+    result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_sample.py"], original, copy)
+    assert result.status == "refused"
+    assert result.error_code == "original_checkout_changed"
+
+
 def test_runner_rejects_test_file_not_in_manifest(tmp_path):
     original, copy, evidence, hashes = make_applied_copy(tmp_path)
     result = run(IsolatedCopyTestRunner(), evidence, hashes, ["tests/test_missing.py"], original, copy)
