@@ -360,6 +360,9 @@ def _atomic_replace(path: Path, data: bytes, mode: int = 0o600) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+    finally:
+        os.close(descriptor)
+    try:
         os.replace(temporary, path)
         _fsync_directory(path.parent)
     except BaseException:
@@ -370,9 +373,6 @@ def _atomic_replace(path: Path, data: bytes, mode: int = 0o600) -> None:
         except OSError:
             pass
         raise
-    finally:
-        os.close(descriptor)
-
 
 def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
     payload = _canonical(manifest) + b"\n"
@@ -389,6 +389,9 @@ def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+    finally:
+        os.close(descriptor)
+    try:
         os.replace(temporary, final)
         _fsync_directory(directory)
     except BaseException:
@@ -399,9 +402,6 @@ def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
-    finally:
-        os.close(descriptor)
-
 
 def _safe_new_directory(path: Path) -> None:
     if path.exists() or path.is_symlink():
