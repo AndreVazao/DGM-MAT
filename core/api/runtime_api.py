@@ -907,47 +907,23 @@ def get_mission_detail(mission_id: str):
 
 
 def _office_roster_snapshot() -> dict:
-    """Expose declared roles separately from observed runtime activity.
+    """Derive agent readiness from current registry, handler, policy and durable task evidence."""
+    from core.organization.readiness import build_office_readiness_snapshot
 
-    Office profiles are a design-time roster, not proof that autonomous workers
-    have started. Activity remains unknown until a dedicated live event source
-    exists for that exact department or agent.
-    """
-    departments = [
-        {
-            "department_id": item.department_id,
-            "name": item.name,
-            "mission": item.mission,
-            "capabilities": list(item.capabilities),
-            "role_state": "defined",
-            "activity_state": "unknown",
-            "activity_reason": "The role catalog does not prove worker activation; no direct department event feed is registered.",
-        }
-        for item in OFFICE_DEPARTMENTS
-    ]
-    agents = []
-    for item in OFFICE_AGENTS:
-        metadata = item.metadata if isinstance(item.metadata, dict) else {}
-        agents.append({
-            "agent_id": item.agent_id,
-            "name": item.name,
-            "department_id": item.department_id,
-            "role": item.role,
-            "skills": list(item.skills),
-            "responsibilities": list(item.responsibilities),
-            "supervisor_id": item.supervisor_id,
-            "memory_scope": item.memory_scope,
-            "execution_maturity": str(metadata.get("execution_maturity") or "ROLE_DEFINED_ONLY"),
-            "activation_blocker": str(metadata.get("activation_blocker") or "Role defined; live worker activation has not been verified."),
-            "activity_state": "unknown",
-        })
-    return {
-        "source": "core.organization.office",
-        "role_state": "declared_catalog",
-        "activity_policy": "Declared roles are not running agents; activity remains unknown without direct runtime evidence.",
-        "departments": departments,
-        "agents": agents,
-    }
+    return build_office_readiness_snapshot(
+        declared_agents=OFFICE_AGENTS,
+        registry=mission_engine.organization_registry,
+        worker_runtime=mission_engine.worker_runtime,
+        task_manager=mission_engine.organization_tasks,
+        configuration=getattr(mission_engine, "readonly_worker_registration", {}),
+    )
+
+
+@router.get("/office/roster")
+def get_office_roster():
+    """Read-only derived readiness roster; never activates or mutates an agent."""
+    return _office_roster_snapshot()
+
 
 @router.get("/office/telemetry")
 def get_office_telemetry():

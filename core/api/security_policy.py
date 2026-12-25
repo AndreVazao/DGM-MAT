@@ -126,6 +126,7 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("GET",), "/runtime/conversations/vault/classified-search", SecurityScope.OPERATOR, "Read-only classified raw evidence search by explicit project, kind and provenance."),
     RouteClassification(("GET",), "/runtime/missions/{mission_id}", SecurityScope.LOCAL_CLIENT, "One durable mission checkpoint and result; read-only."),
     RouteClassification(("GET",), "/runtime/office/telemetry", SecurityScope.LOCAL_CLIENT, "Content-minimized read-only mission/queue telemetry for the virtual office."),
+    RouteClassification(("GET",), "/runtime/office/roster", SecurityScope.LOCAL_CLIENT, "Read-only derived agent readiness, exact blockers and coherent counts; never activates workers."),
     RouteClassification(("POST",), "/runtime/organization/tasks", SecurityScope.OPERATOR, "Issues one fixed read-only task to a host-allowlisted specialist and persists its receipt."),
     RouteClassification(("GET",), "/runtime/organization/tasks/{task_id}", SecurityScope.LOCAL_CLIENT, "Reads task status, durable worker result and SHA-256 digest."),
     RouteClassification(("POST",), "/runtime/organization/tasks/{task_id}/dispatch", SecurityScope.OPERATOR, "Resumes one assigned typed task using its deterministic durable message identity."),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -143,17 +144,14 @@ def test_mission_engine_routes_typed_inventory_through_registered_executor(tmp_p
     from core.autonomy.mission_models import MissionStatus
     from core.organization.message_bus import InternalMessageBus
 
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    monkeypatch.setenv("DGM_READ_ONLY_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("DGM_READ_ONLY_REPOSITORIES", json.dumps({"DGM-MAT": "demo"}))
     engine = MissionEngine(organization_bus=InternalMessageBus())
     engine.missions_path = tmp_path
-    from core.organization.models import AgentStatus
     agent_id = "agent:repository-cartographer"
-    engine.worker_runtime.register_handler(
-        agent_id,
-        lambda message: {"worker": "repository-cartographer"},
-        capabilities=("file-inventory", "project-tree"),
-    )
-    profile = engine.organization_registry.get_agent(agent_id)
-    monkeypatch.setattr(profile, "status", AgentStatus.AVAILABLE)
+    assert engine.readonly_worker_registration["status"] == "REGISTERED"
     monkeypatch.setattr(engine, "_sync_state", lambda mission: None)
     monkeypatch.setattr(engine, "_emit_mission_result", lambda mission, result: None)
     monkeypatch.setattr(engine, "_record_execution_observation", lambda mission, result, status: None)
