@@ -81,13 +81,14 @@ class MissionEngine:
         # One task manager shares the existing durable organization bus. It does
         # not create a parallel database and never executes task descriptions.
         self.organization_tasks = OrganizationTaskManager(self.organization_bus)
-        self.organization_delegation = DelegationEngine(
-            self.organization_registry, self.organization_tasks, self.worker_runtime
-        )
         # Read-only repository specialists remain disabled unless the operator
         # explicitly supplies a host-owned workspace root and repository allowlist.
         self.readonly_worker_registration = register_configured_readonly_workers(
             self.worker_runtime, registry=self.organization_registry
+        )
+        self.organization_delegation = DelegationEngine(
+            self.organization_registry, self.organization_tasks, self.worker_runtime,
+            configuration=self.readonly_worker_registration,
         )
         self.readonly_worker_orchestrator = ReadOnlyWorkerOrchestrator(
             self.organization_bus, self.worker_runtime
