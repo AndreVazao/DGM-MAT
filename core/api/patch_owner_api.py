@@ -84,8 +84,14 @@ def _allowlisted_projects() -> dict[str, dict[str, Any]]:
             raise HTTPException(status_code=503, detail="Host project allowlist entry is incomplete.")
     return projects
 
-def _context_sha256(source_hashes: dict[str, str]) -> str:
-    canonical = json.dumps(source_hashes, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+def _context_sha256(project_id: str, repository_id: str, objective: str, source_hashes: dict[str, str]) -> str:
+    context = {
+        "project_id": project_id,
+        "repository_id": repository_id,
+        "objective": objective,
+        "source_sha256": source_hashes,
+    }
+    canonical = json.dumps(context, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 def _audit(db: sqlite3.Connection, proposal_id: str, actor: str, event: str, reason: str = "") -> None:
@@ -119,7 +125,7 @@ def create_patch_proposal(body: ProposalCreate, request: Request):
     if proposal.status != "proposed" or not proposal.diff or not proposal.proposal_sha256 or not proposal.base_sha256:
         raise HTTPException(status_code=503, detail={"status": "unavailable", "reason": proposal.reason or "proposal_engine_did_not_return_a_valid_proposal", "read_only": True, "saved": False})
     payload = proposal.to_dict()
-    context_hash = _context_sha256(proposal.source_sha256)
+    context_hash = _context_sha256(body.project_id, body.repository_id, body.objective, proposal.source_sha256)
     proposal_id = "patch-proposal-" + uuid.uuid4().hex
     _initialize()
     try:
@@ -130,6 +136,8 @@ def create_patch_proposal(body: ProposalCreate, request: Request):
                 (principal["subject"], body.project_id, body.repository_id,
                  proposal.proposal_sha256, proposal.base_sha256, context_hash)).fetchone()
             if duplicate is not None:
+                _audit(db, duplicate["proposal_id"], principal["subject"], "PROPOSAL_REPLAY_REJECTED", "duplicate_binding")
+                db.commit()
                 raise HTTPException(status_code=409, detail="Equivalent proposal already exists; duplicate request refused.")
             db.execute("""INSERT INTO dgm_owner_patch_proposals
                 (proposal_id,operator_id,project_id,repository_id,proposal_sha256,base_sha256,context_sha256,payload_json,status)
