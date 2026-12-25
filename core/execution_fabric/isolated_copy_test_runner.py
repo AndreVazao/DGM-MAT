@@ -31,7 +31,7 @@ import os, sys, socket, resource
 expected = int(sys.argv[1])
 if os.stat("/proc/self/ns/net").st_ino == expected:
     raise SystemExit(120)
-if {name for _, name in socket.if_nameindex()} - {"lo"}:
+if {name for _, name in socket.if_nameindex()} != {"lo"}:
     raise SystemExit(121)
 try:
     routes = open("/proc/net/route", "r", encoding="ascii").read().splitlines()[1:]
@@ -168,6 +168,16 @@ class IsolatedCopyTestRunner:
         if not source.is_dir() or not copy.is_dir() or source == copy:
             raise IsolatedCopyRunnerError("copy_or_original_invalid")
         try:
+            evidence.relative_to(source)
+            raise IsolatedCopyRunnerError("evidence_inside_original_checkout")
+        except ValueError:
+            pass
+        try:
+            source.relative_to(evidence)
+            raise IsolatedCopyRunnerError("original_checkout_inside_evidence")
+        except ValueError:
+            pass
+        try:
             copy.relative_to(source)
             raise IsolatedCopyRunnerError("copy_inside_original_checkout")
         except ValueError:
@@ -301,7 +311,11 @@ class IsolatedCopyTestRunner:
                 os.killpg(process.pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 process.kill()
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         for reader in readers:
             reader.join(timeout=3)
         for stream in (process.stdout, process.stderr):
@@ -395,7 +409,7 @@ class IsolatedCopyTestRunner:
                 status, proposal_sha, copy_sha, None, selected, None, "", "", False,
                 int((time.monotonic() - started) * 1000), "not_proven", None, code,
             )
-        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        except (OSError, TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
             result = IsolatedTestRunResult(
                 "runner_error", proposal_sha, copy_sha, None, selected, None, "", "", False,
                 int((time.monotonic() - started) * 1000), "not_proven", None, "runner_validation_or_io_error",
