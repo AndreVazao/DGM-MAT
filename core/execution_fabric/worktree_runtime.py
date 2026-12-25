@@ -186,6 +186,8 @@ class WorktreeRuntime:
         *,
         expected_proposal_sha256: str,
         expected_file_sha256: dict[str, str],
+        expected_source_root: str | Path,
+        expected_destination: str | Path,
     ):
         """Run allowlisted pytest files only in a verified #441 applied copy.
 
@@ -204,5 +206,7 @@ class WorktreeRuntime:
             test_paths,
             expected_proposal_sha256=expected_proposal_sha256,
             expected_file_sha256=expected_file_sha256,
+            expected_source_root=expected_source_root,
+            expected_destination=expected_destination,
         )
 
