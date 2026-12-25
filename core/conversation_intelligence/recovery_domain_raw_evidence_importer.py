@@ -1,7 +1,7 @@
 """Import RecoveryLedger rows and legacy domain-memory files as raw evidence.
 
-The source stores are opened read-only. Domain files are deliberately treated as
-opaque UTF-8 evidence: MemoryEngine.store_memory currently writes str(content),
+The source stores are opened read-only. Legacy domain files are deliberately treated
+as opaque UTF-8 evidence because older MemoryEngine versions wrote str(content),
 not JSON serialization, despite the .json suffix. No parsing or promotion occurs.
 """
 from __future__ import annotations
