@@ -693,7 +693,7 @@ class VaultRawEvidenceImporter:
         if not isinstance(items, list) or not 1 <= len(items) <= 100:
             raise ValueError("Classification batch must contain between 1 and 100 items")
         normalized = []
-        seen: set[str] = set()
+        seen: set[tuple[str, str, str]] = set()
         for item in items:
             if not isinstance(item, dict) or set(item) != {"record_id", "kind"}:
                 raise ValueError("Each classification pair must contain only record_id and kind")
