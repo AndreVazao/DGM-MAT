@@ -1,6 +1,6 @@
 """Local OPERATOR API for durable read-only patch proposals and exact-hash owner approval."""
 from __future__ import annotations
-import hashlib, json, os, sqlite3, uuid
+import hashlib, json, os, sqlite3, threading, uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +13,24 @@ from core.execution_fabric.transactional_isolated_patch_applier import Transacti
 from core.execution_fabric.isolated_copy_test_runner import IsolatedCopyTestRunner
 
 router = APIRouter(prefix="/operator/patch-proposals", tags=["operator-patch-proposals"])
+
+# Executions running in this process. Recovery reconciles only interrupted
+# work: a live apply/test in this process must never be "recovered" under
+# itself. A crash clears the registry with the process.
+_ACTIVE_EXECUTIONS: set[str] = set()
+_ACTIVE_LOCK = threading.Lock()
+
+def _mark_active(proposal_id: str) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_EXECUTIONS.add(proposal_id)
+
+def _unmark_active(proposal_id: str) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_EXECUTIONS.discard(proposal_id)
+
+def _is_active(proposal_id: str) -> bool:
+    with _ACTIVE_LOCK:
+        return proposal_id in _ACTIVE_EXECUTIONS
 
 class ProposalCreate(BaseModel):
     project_id: str = Field(min_length=1, max_length=64)
@@ -394,6 +412,7 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
             )
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_STARTED")
             db.commit()
+            _mark_active(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -440,10 +459,13 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
         execution_status = "APPLY_FAILED"
     try:
         with _connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING'",
                 (execution_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
-            )
+            ).rowcount
+            if changed != 1:
+                _unmark_active(proposal_id)
+                raise HTTPException(status_code=503, detail="Execution state changed during apply; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_" + execution_status, str(result_data.get("error_code") or ""))
             approval_state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
             if status == "rejected_before_consumption" and approval_state is not None and approval_state["status"] == "EXPIRED":
@@ -451,7 +473,9 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
                 db.execute("UPDATE dgm_owner_patch_proposals SET status='PROPOSED',approval_id=NULL,confirmed_at_utc=NULL WHERE proposal_id=?", (proposal_id,))
                 _audit(db, proposal_id, principal["subject"], "APPROVAL_EXPIRED_RECONFIRM_REQUIRED", "expiry_race")
     except sqlite3.Error:
+        _unmark_active(proposal_id)
         raise HTTPException(status_code=503, detail="Apply result could not be durably recorded; inspect the applier evidence before retrying.")
+    _unmark_active(proposal_id)
     if execution_status == "APPLIED":
         return {"proposal_id": proposal_id, "status": execution_status, "apply_result": result_data, "tests_started": False}
     code = 409 if execution_status == "REJECTED" else 503
@@ -500,6 +524,7 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
                 raise HTTPException(status_code=409, detail="A test run already exists or another request claimed it.")
             _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RETRY_STARTED" if retrying_unavailable else "PATCH_TESTS_STARTED", ",".join(selected))
             db.commit()
+            _mark_active(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -507,18 +532,17 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
 
     try:
         runner = IsolatedCopyTestRunner(timeout_seconds=int(project.get("test_timeout_seconds", 120)))
-        result_filename = "test-run-result.json"
-        if retrying_unavailable:
-            attempt = 1
-            while True:
-                candidate = f"test-run-result-retry-{attempt}.json"
-                candidate_path = Path(execution["evidence_directory"]) / candidate
-                if not candidate_path.exists() and not candidate_path.is_symlink():
-                    result_filename = candidate
-                    break
-                attempt += 1
-                if attempt > 100:
-                    raise RuntimeError("test_result_retry_budget_exhausted")
+        # A recovered run may already have persisted a result file that was
+        # not adopted; never overwrite evidence, pick the first free name.
+        result_filename = None
+        for attempt in range(0, 101):
+            candidate = "test-run-result.json" if attempt == 0 else f"test-run-result-retry-{attempt}.json"
+            candidate_path = bound_evidence / candidate
+            if not candidate_path.exists() and not candidate_path.is_symlink():
+                result_filename = candidate
+                break
+        if result_filename is None:
+            raise RuntimeError("test_result_retry_budget_exhausted")
         result = runner.run(
             bound_evidence, selected,
             expected_proposal_sha256=row["proposal_sha256"],
@@ -545,13 +569,18 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
         final_status = "TEST_UNAVAILABLE"
     try:
         with _connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
                 (final_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
-            )
+            ).rowcount
+            if changed != 1:
+                _unmark_active(proposal_id)
+                raise HTTPException(status_code=503, detail="Execution state changed during tests; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_" + final_status, str(result_data.get("error_code") or ""))
     except sqlite3.Error:
+        _unmark_active(proposal_id)
         raise HTTPException(status_code=503, detail="Test result could not be durably recorded; do not infer success.")
+    _unmark_active(proposal_id)
     return {"proposal_id": proposal_id, "status": final_status, "test_result": result_data}
 
 
@@ -747,6 +776,19 @@ def _verified_runner_result(row, project: dict[str, Any], execution, manifest: d
     return result
 
 
+def _approval_consumed_state(row) -> bool | None:
+    try:
+        with _connect_read_only() as db:
+            state = db.execute(
+                "SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)
+            ).fetchone()
+    except Exception:
+        return None
+    if state is None:
+        return None
+    return state["status"] == "CONSUMED"
+
+
 @router.post("/{proposal_id}/recover")
 def recover_patch_execution(proposal_id: str, request: Request):
     principal = _operator(request)
@@ -762,9 +804,25 @@ def recover_patch_execution(proposal_id: str, request: Request):
             project = projects.get(row["project_id"])
             if not isinstance(project, dict) or project.get("repository_id") != row["repository_id"]:
                 raise HTTPException(status_code=403, detail="Project/repository is no longer host-allowlisted.")
-            if execution["status"] == "APPLYING":
+            if _is_active(proposal_id):
+                raise HTTPException(status_code=409, detail="Execution is still running in this process; recovery only reconciles interrupted work.")
+            if execution["status"] in {"APPLYING", "RECOVERY_REQUIRED", "APPLY_RECOVERY_REQUIRED", "ROLLBACK_FAILED"}:
                 try:
-                    _, evidence, _ = _bound_execution_paths(project, proposal_id, execution)
+                    destination, evidence, _ = _bound_execution_paths(project, proposal_id, execution)
+                    if not (evidence / "manifest.json").exists():
+                        # Crash before the applier wrote its journal. Only a
+                        # still-pending approval with no copy is retryable;
+                        # never claim consumption that did not happen.
+                        consumed = _approval_consumed_state(row)
+                        if consumed is False and not destination.exists() and not destination.is_symlink():
+                            db.execute("DELETE FROM dgm_owner_patch_executions WHERE proposal_id=? AND status=?", (proposal_id, execution["status"]))
+                            _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RECOVERED_NOT_STARTED")
+                            db.commit()
+                            return {"proposal_id": proposal_id, "status": "REJECTED", "retry_ready": True,
+                                    "apply_result": {"status": "not_started_before_consumption",
+                                                     "approval_id": row["approval_id"],
+                                                     "approval_consumed": False, "success": False}}
+                        raise ValueError("recovery_manifest_missing")
                     manifest = _read_execution_json(evidence / "manifest.json")
                     _verify_recovery_manifest_binding(row, project, execution, manifest)
                     if manifest.get("status") == "APPLIED":
@@ -786,19 +844,19 @@ def recover_patch_execution(proposal_id: str, request: Request):
                     recovered_status = "APPLY_RECOVERY_REQUIRED"
                     recovered_apply = {
                         "status": "recovery_unverified", "approval_id": row["approval_id"],
-                        "approval_consumed": True, "destination": execution["destination"],
+                        "approval_consumed": _approval_consumed_state(row), "destination": execution["destination"],
                         "evidence_directory": execution["evidence_directory"],
                         "changed_files": [], "before_sha256": {}, "after_sha256": {},
                         "error_code": type(exc).__name__, "rollback_verified": None, "success": False,
                     }
                 db.execute(
-                    "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING'",
-                    (recovered_status, json.dumps(recovered_apply, ensure_ascii=False, sort_keys=True), proposal_id),
+                    "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status=?",
+                    (recovered_status, json.dumps(recovered_apply, ensure_ascii=False, sort_keys=True), proposal_id, execution["status"]),
                 )
                 _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RECOVERED_" + recovered_status)
                 db.commit()
                 return {"proposal_id": proposal_id, "status": recovered_status, "apply_result": recovered_apply, "tests_started": False}
-            if execution["status"] in {"TESTING", "TEST_UNAVAILABLE"}:
+            if execution["status"] in {"TESTING", "TEST_UNAVAILABLE", "TEST_RECOVERY_REQUIRED"}:
                 try:
                     _, evidence, _ = _bound_execution_paths(project, proposal_id, execution)
                     manifest = _read_execution_json(evidence / "manifest.json")
@@ -814,17 +872,14 @@ def recover_patch_execution(proposal_id: str, request: Request):
                             reverse=True,
                         )
                         result_path = candidates[0] if candidates else None
+                        recovered_result_status = None
                         if result_path is not None and (result_path.exists() or result_path.is_symlink()):
-                            runner_result = _verified_runner_result(row, project, execution, manifest, result_path)
-                            runner_status = runner_result["status"]
-                            recovered_status = "TEST_PASSED" if runner_status == "passed" else ("TEST_FAILED" if runner_status == "failed" else "TEST_UNAVAILABLE")
-                            db.execute(
-                                "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
-                                (recovered_status, json.dumps(runner_result, ensure_ascii=False, sort_keys=True), proposal_id),
-                            )
-                            _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RECOVERED_" + recovered_status)
-                            db.commit()
-                            return {"proposal_id": proposal_id, "status": recovered_status, "test_result": runner_result, "retry_ready": recovered_status == "TEST_UNAVAILABLE"}
+                            # Binding/copy are verified, but a persisted
+                            # result's exit/stdout cannot be authenticated:
+                            # never adopt passed/failed from evidence alone.
+                            # The copy is reopened and tests rerun for real.
+                            recovered_result_status = _verified_runner_result(
+                                row, project, execution, manifest, result_path)["status"]
                         _verify_applied_manifest(row, project, execution, manifest)
                         retry_status = "TEST_UNAVAILABLE" if previous_result is not None else "APPLIED"
                         retry_json = json.dumps(previous_result, ensure_ascii=False, sort_keys=True) if previous_result is not None else None
@@ -834,13 +889,21 @@ def recover_patch_execution(proposal_id: str, request: Request):
                         )
                         _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RECOVERED_RETRYABLE")
                         db.commit()
-                        return {"proposal_id": proposal_id, "status": retry_status, "retry_ready": True, "reapplied": False}
+                        return {"proposal_id": proposal_id, "status": retry_status, "retry_ready": True,
+                                "reapplied": False, "recovered_result_status": recovered_result_status,
+                                "recovered_result_adopted": False}
                     _verify_applied_manifest(row, project, execution, manifest)
+                    if execution["status"] == "TEST_RECOVERY_REQUIRED":
+                        db.execute(
+                            "UPDATE dgm_owner_patch_executions SET status='TEST_UNAVAILABLE',test_result_json=NULL,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TEST_RECOVERY_REQUIRED'",
+                            (proposal_id,),
+                        )
+                        _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RECOVERED_RETRYABLE")
                     db.commit()
                     return {"proposal_id": proposal_id, "status": "TEST_UNAVAILABLE", "retry_ready": True, "reapplied": False}
                 except Exception as exc:
                     db.execute(
-                        "UPDATE dgm_owner_patch_executions SET status='TEST_RECOVERY_REQUIRED',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status IN ('TESTING','TEST_UNAVAILABLE')",
+                        "UPDATE dgm_owner_patch_executions SET status='TEST_RECOVERY_REQUIRED',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status IN ('TESTING','TEST_UNAVAILABLE','TEST_RECOVERY_REQUIRED')",
                         (proposal_id,),
                     )
                     _audit(db, proposal_id, principal["subject"], "PATCH_TEST_RECOVERY_REQUIRED", type(exc).__name__)

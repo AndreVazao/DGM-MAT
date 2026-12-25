@@ -488,6 +488,7 @@ def test_http_recover_interrupted_applying_without_journal_is_terminal_honest(ow
     assert response.status_code == 200
     assert response.json()["status"] == "APPLY_RECOVERY_REQUIRED"
     assert response.json()["apply_result"]["success"] is False
+    assert response.json()["apply_result"]["approval_consumed"] is False
 
 
 def test_http_recover_testing_with_persisted_runner_result(owner_api, monkeypatch):
@@ -508,10 +509,15 @@ def test_http_recover_testing_with_persisted_runner_result(owner_api, monkeypatc
     result_path.write_text(json.dumps(runner_result), encoding="utf-8")
     response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "TEST_PASSED"
+    # A persisted result cannot be authenticated (exit/stdout are forgeable
+    # from evidence alone): recovery reopens the verified copy for a real
+    # rerun instead of adopting passed/failed.
+    assert response.json()["status"] == "APPLIED"
+    assert response.json()["retry_ready"] is True
+    assert response.json()["recovered_result_status"] == "passed"
+    assert response.json()["recovered_result_adopted"] is False
     state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
-    assert state["status"] == "TEST_PASSED"
-    assert state["test_result"]["copy_sha256"] == copy_sha
+    assert state["status"] == "APPLIED"
 
 
 def test_http_recover_testing_without_result_reopens_same_verified_copy(owner_api, monkeypatch):
@@ -571,3 +577,62 @@ def test_http_test_unavailable_can_retry_same_copy_without_reapplying(owner_api,
     state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
     assert state["status"] == "TEST_PASSED"
     assert state["apply_result"]["status"] == "applied_to_isolated_copy"
+
+
+def test_http_recover_recovery_required_state_from_interrupted_apply(owner_api, monkeypatch):
+    import sqlite3
+    client, owner, _, _, tmp_path = owner_api
+    data, confirmed, destination, evidence, manifest, _, _ = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "APPLYING",
+    )
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    db.execute("UPDATE dgm_owner_patch_executions SET status='RECOVERY_REQUIRED' WHERE proposal_id=?",
+               (data["proposal_id"],))
+    db.commit(); db.close()
+    monkeypatch.setattr(
+        patch_owner_api.TransactionalIsolatedPatchApplier, "recover_interrupted",
+        staticmethod(lambda path: PatchApplyResult(
+            "recovered_rollback", confirmed["approval_id"], True, str(destination), str(evidence),
+            ("src/module.py",), ExecutionProposal.source_sha256, {}, None, True,
+        )),
+    )
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "ROLLED_BACK"
+
+
+def test_http_recover_pre_manifest_crash_before_consumption_is_retryable(owner_api, monkeypatch):
+    import sqlite3
+    client, owner, _, _, tmp_path = owner_api
+    _execution_allowlist(monkeypatch, tmp_path)
+    data, confirmed = _prepare_execution(client, owner, monkeypatch)
+    destination = tmp_path / "isolated-copies" / data["proposal_id"]
+    evidence = tmp_path / "patch-evidence" / data["proposal_id"]
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    db.execute(
+        "INSERT INTO dgm_owner_patch_executions(proposal_id,status,destination,evidence_directory) VALUES(?,?,?,?)",
+        (data["proposal_id"], "APPLYING", str(destination), str(evidence)),
+    )
+    db.commit(); db.close()
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "REJECTED" and response.json()["retry_ready"] is True
+    assert response.json()["apply_result"]["approval_consumed"] is False
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "NOT_STARTED"
+
+
+def test_http_recover_refuses_execution_still_running_in_process(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, _, _, _, copy_sha = _seed_recovery_execution(
+        client, owner, monkeypatch, tmp_path, "TESTING",
+    )
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    patch_owner_api._mark_active(data["proposal_id"])
+    try:
+        response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    finally:
+        patch_owner_api._unmark_active(data["proposal_id"])
+    assert response.status_code == 409
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "TESTING"
