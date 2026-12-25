@@ -64,7 +64,7 @@ def setup_dispatcher(tmp_path):
     )
     assert registration["status"] == "REGISTERED"
     tasks = OrganizationTaskManager(bus)
-    delegation = DelegationEngine(registry, tasks, runtime)
+    delegation = DelegationEngine(registry, tasks, runtime, configuration=registration)
     orchestrator = ReadOnlyWorkerOrchestrator(bus, runtime)
     dispatcher = OrganizationTaskDispatcher(tasks, delegation, orchestrator)
     return bus, tasks, delegation, dispatcher
