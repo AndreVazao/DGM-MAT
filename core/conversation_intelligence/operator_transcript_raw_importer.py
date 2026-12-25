@@ -114,10 +114,12 @@ def _read_stable_source(path: Path) -> tuple[bytes, str]:
 def _markdown_messages(text: str) -> tuple[list[dict[str, Any]], str | None]:
     lines = text.splitlines()
     title = None
-    for line in lines:
+    title_line_index = None
+    for index, line in enumerate(lines):
         match = re.match(r"^#\s+(.+?)\s*#*\s*$", line)
         if match:
             title = match.group(1).strip()[:500] or None
+            title_line_index = index
             break
     messages: list[dict[str, Any]] = []
     current_role: str | None = None
@@ -131,7 +133,9 @@ def _markdown_messages(text: str) -> tuple[list[dict[str, Any]], str | None]:
             messages.append({"role": current_role, "text": body})
         current_lines = []
 
-    for line in lines:
+    for index, line in enumerate(lines):
+        if index == title_line_index:
+            continue
         match = _ROLE_MARKER.match(line)
         if match:
             found_marker = True
@@ -147,7 +151,6 @@ def _markdown_messages(text: str) -> tuple[list[dict[str, Any]], str | None]:
     # Without an explicit speaker marker, preserve the complete file as one
     # message and never infer who authored it.
     return ([{"role": None, "text": text}] if text else []), title
-
 
 def _parse_transcript(raw: bytes, suffix: str, operator_conversation_id: str | None,
                       operator_title: str | None) -> tuple[str, str | None, list[dict[str, Any]], str]:
