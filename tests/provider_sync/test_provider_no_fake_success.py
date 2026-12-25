@@ -197,7 +197,7 @@ def test_legacy_model_router_never_routes_to_openai_or_cloud():
 
 
 def test_provider_ranker_excludes_registered_paid_cloud_adapters(monkeypatch):
-    from core.provider_mesh import provider_ranker as ranker_module
+    import core.provider_mesh.provider_ranker as ranker_module
 
     class PaidProvider(ProviderBase):
         def __init__(self):
