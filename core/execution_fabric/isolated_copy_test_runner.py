@@ -300,7 +300,12 @@ class IsolatedCopyTestRunner:
             mountpoint = _resolve_no_symlink_components(mountpoint)
         except (OSError, IsolatedCopyRunnerError):
             raise IsolatedCopyRunnerError("network_isolation_unavailable") from None
-        if any(
+        protected = (
+            Path("/home"), Path("/root"), Path("/run"), Path("/etc/ssh"),
+            Path("/etc/ssl/private"), Path("/var/lib"), Path("/mnt"),
+            Path("/media"), Path("/srv"), Path("/tmp"), Path.home(),
+        )
+        if any(self._is_relative_to(mountpoint, root) for root in protected) or any(
             self._is_relative_to(mountpoint, root) or self._is_relative_to(root, mountpoint)
             for root in (evidence, copy, source)
         ):
