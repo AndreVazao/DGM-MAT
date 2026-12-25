@@ -1,20 +1,20 @@
 """MissionEngine surface for typed, receipt-backed organization task execution."""
+import json
 from core.autonomy.mission_engine import MissionEngine
 from core.organization.message_bus import InternalMessageBus
 from core.organization.models import AgentStatus, Task, TaskStatus
 
 
 def test_mission_engine_dispatches_only_typed_tasks_and_persists_receipt(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    monkeypatch.setenv("DGM_READ_ONLY_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("DGM_READ_ONLY_REPOSITORIES", json.dumps({"demo": "demo"}))
     database = tmp_path / "organization.sqlite3"
     bus = InternalMessageBus(database)
     engine = MissionEngine(organization_bus=bus)
     agent_id = "agent:repository-cartographer"
-    engine.worker_runtime.register_handler(
-        agent_id,
-        lambda message: {"worker": "repository-cartographer"},
-        capabilities=("file-inventory", "project-tree"),
-    )
-    engine.organization_registry.set_status(agent_id, AgentStatus.AVAILABLE)
+    assert engine.readonly_worker_registration["status"] == "REGISTERED"
     task = Task(
         task_id="task:mission-engine-typed-dispatch",
         title="Inventory repository",
@@ -71,16 +71,14 @@ def test_typed_mission_waits_for_registered_worker_before_queueing():
 
 
 def test_typed_mission_is_queued_only_after_worker_handler_and_capabilities_exist(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    monkeypatch.setenv("DGM_READ_ONLY_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("DGM_READ_ONLY_REPOSITORIES", json.dumps({"demo": "demo"}))
     engine = MissionEngine(organization_bus=InternalMessageBus())
     engine.missions_path = tmp_path
     agent_id = "agent:repository-cartographer"
-    engine.worker_runtime.register_handler(
-        agent_id,
-        lambda message: {"worker": "repository-cartographer"},
-        capabilities=("file-inventory", "project-tree"),
-    )
-    profile = engine.organization_registry.get_agent(agent_id)
-    monkeypatch.setattr(profile, "status", AgentStatus.AVAILABLE)
+    assert engine.readonly_worker_registration["status"] == "REGISTERED"
 
     mission = engine.create_mission(
         "inventory repository demo",

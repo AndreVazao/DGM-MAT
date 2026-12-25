@@ -6,13 +6,15 @@ Execution remains behind the governed delegation/runtime boundary.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+
 from .bootstrap import bootstrap_registry
 from .models import AgentProfile, AgentStatus, Department
 from .registry import AgentRegistry
 
 
 OFFICE_DEPARTMENTS = (
-    Department("backend-reliability", "Backend & Reliability", "API, service lifecycle, recovery, logging and operational stability", ["python", "fastapi", "reliability"], ["repo:read", "repo:write:backend", "tests:run"]),
+    Department("backend-reliability", "Backend & Reliability", "API, service lifecycle, recovery, logging and operational stability", ["python", "fastapi", "reliability"], ["repo:read", "repo:write:backend", "tests:run", "reports:write"]),
     Department("frontend", "Frontend & Cockpit", "PC cockpit, mobile cockpit, accessibility and UI-client integration", ["frontend", "ui", "accessibility"], ["repo:read", "repo:write:frontend", "tests:run"]),
     Department("api-integration", "API & Integration", "Contracts, clients, schemas, compatibility and integration tests", ["api", "contracts", "integration"], ["repo:read", "repo:write:api", "tests:run"]),
     Department("repository-intelligence", "Repository Intelligence", "Repository inventory, project trees, ownership maps and drift detection", ["inventory", "tree", "architecture"], ["repo:read", "reports:write"]),
@@ -53,7 +55,8 @@ def bootstrap_full_office(registry: AgentRegistry | None = None) -> AgentRegistr
     bootstrap_registry(registry)
     for department in OFFICE_DEPARTMENTS:
         if registry.get_department(department.department_id) is None:
-            registry.register_department(department)
+            registry.register_department(deepcopy(department))
     for agent in OFFICE_AGENTS:
-        registry.reconcile_agent_profile(agent)
+        # Runtime status/permissions must never mutate the declared catalog.
+        registry.reconcile_agent_profile(deepcopy(agent))
     return registry

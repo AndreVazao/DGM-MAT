@@ -724,10 +724,18 @@ class MissionEngine:
             capabilities = policy.get("capabilities", ())
             profile = self.organization_registry.get_agent(agent_id) if isinstance(agent_id, str) else None
             profile_status = getattr(getattr(profile, "status", None), "value", getattr(profile, "status", None))
+            registration = getattr(self, "readonly_worker_registration", {}) or {}
+            configured_agents = set(registration.get("registered_agents") or ())
+            configured_agents.update(registration.get("already_registered_agents") or ())
+            configured = (
+                registration.get("status") in {"REGISTERED", "ALREADY_REGISTERED"}
+                and agent_id in configured_agents
+            )
             ready = (
                 isinstance(agent_id, str)
                 and profile is not None
                 and profile_status == "AVAILABLE"
+                and configured
                 and self.worker_runtime.has_handler(agent_id)
                 and self.worker_runtime.declares_capabilities(agent_id, capabilities)
             )

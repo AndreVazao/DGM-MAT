@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from .models import AgentProfile, Department
 from .registry import AgentRegistry
 
@@ -9,7 +11,7 @@ from .registry import AgentRegistry
 DEPARTMENTS = (
     Department("hq", "DGM-MAT HQ", "orchestration, governance and integration"),
     Department("engineering", "Engineering", "software architecture and implementation"),
-    Department("qa", "Quality Assurance", "independent verification"),
+    Department("qa", "Quality Assurance", "independent verification", [], ["repo:read", "reports:write"]),
     Department("bug-hunters", "Bug Hunters", "independent failure discovery"),
     Department("devops", "DevOps", "build, CI/CD and deployment"),
     Department("research", "Research", "evidence-based technical research"),
@@ -33,8 +35,8 @@ def bootstrap_registry(registry: AgentRegistry) -> AgentRegistry:
     """Seed departments/workers exactly once; never deletes existing records."""
     for department in DEPARTMENTS:
         if registry.get_department(department.department_id) is None:
-            registry.register_department(department)
+            registry.register_department(deepcopy(department))
     for agent in PILOT_AGENTS:
         if registry.get_agent(agent.agent_id) is None:
-            registry.register_agent(agent)
+            registry.register_agent(deepcopy(agent))
     return registry

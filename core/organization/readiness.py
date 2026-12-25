@@ -57,10 +57,14 @@ def _durable_task_evidence(agent_id: str, task_manager: Any) -> dict[str, str] |
             ).encode("utf-8")
         except (TypeError, ValueError):
             continue
+        result_sha256 = hashlib.sha256(canonical).hexdigest()
+        stored_sha256 = execution.get("result_sha256")
+        if stored_sha256 is not None and stored_sha256 != result_sha256:
+            continue
         return {
             "task_id": task.task_id,
             "message_id": execution["message_id"],
-            "result_sha256": hashlib.sha256(canonical).hexdigest(),
+            "result_sha256": result_sha256,
         }
     return None
 
@@ -81,7 +85,10 @@ def evaluate_agent_readiness(
     if not configured:
         reasons.append("not_configured")
     if has_handler:
-        if not _normalized(capabilities) or not _normalized(capabilities).issubset(_normalized(agent.skills)):
+        declared_capabilities = _normalized(agent.skills) | _normalized(
+            department.capabilities if department is not None else []
+        )
+        if not _normalized(capabilities) or not _normalized(capabilities).issubset(declared_capabilities):
             reasons.append("capability_mismatch")
 
     required_permissions = _normalized(declared_profile.permissions)

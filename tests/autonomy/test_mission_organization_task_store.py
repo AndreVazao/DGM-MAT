@@ -1,4 +1,5 @@
 """MissionEngine integration for the durable organization task store."""
+import json
 from core.autonomy.mission_engine import MissionEngine
 from core.organization.message_bus import InternalMessageBus
 from core.organization.models import AgentStatus, Task, TaskStatus
@@ -37,17 +38,15 @@ def test_mission_engine_restores_tasks_from_its_existing_organization_bus(tmp_pa
     second_bus.close()
 
 
-def test_mission_engine_delegates_only_to_a_registered_capability_compatible_handler(tmp_path):
+def test_mission_engine_delegates_only_to_a_registered_capability_compatible_handler(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    monkeypatch.setenv("DGM_READ_ONLY_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.setenv("DGM_READ_ONLY_REPOSITORIES", json.dumps({"demo": "demo"}))
     bus = InternalMessageBus(tmp_path / "organization.sqlite3")
     engine = MissionEngine(organization_bus=bus)
     agent_id = "agent:repository-cartographer"
-
-    engine.worker_runtime.register_handler(
-        agent_id,
-        lambda message: {"accepted": True},
-        capabilities=("file-inventory", "project-tree"),
-    )
-    engine.organization_registry.set_status(agent_id, AgentStatus.AVAILABLE)
+    assert engine.readonly_worker_registration["status"] == "REGISTERED"
     task = Task(
         task_id="task:mission-engine-delegation",
         title="Inventory allowlisted repository",

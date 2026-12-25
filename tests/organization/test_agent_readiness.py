@@ -55,14 +55,13 @@ def test_readonly_roster_with_allowlist_reports_only_qualified_handlers_ready(tm
     )
     roster = _snapshot(registry, runtime, tasks, registration)
     by_id = {item["agent_id"]: item for item in roster["agents"]}
-    cartographer = by_id["agent:repository-cartographer"]
-    assert cartographer["state"] == "READY"
-    assert cartographer["reasons"] == ["no_task_evidence"]
-    assert cartographer["delegable_now"] is True
-    for agent_id in ("agent:python-source-analyst", "agent:python-test-inventory"):
-        assert by_id[agent_id]["state"] == "CONFIGURED"
-        assert "missing_permission" in by_id[agent_id]["reasons"]
-        assert by_id[agent_id]["delegable_now"] is False
+    for agent_id in (
+        "agent:repository-cartographer", "agent:python-source-analyst",
+        "agent:python-test-inventory",
+    ):
+        assert by_id[agent_id]["state"] == "READY"
+        assert by_id[agent_id]["reasons"] == ["no_task_evidence"]
+        assert by_id[agent_id]["delegable_now"] is True
     assert sum(roster["counts"][state] for state in (
         "ROLE_DEFINED_ONLY", "CONFIGURED", "READY", "TASK_VALIDATED"
     )) == roster["counts"]["total"]
@@ -164,4 +163,38 @@ def test_task_validated_requires_durable_completed_receipt(tmp_path):
     assert cartographer["task_evidence"]["task_id"] == task.task_id
     assert cartographer["task_evidence"]["message_id"] == "msg:durable-validation"
     assert len(cartographer["task_evidence"]["result_sha256"]) == 64
+    bus.close()
+
+
+def test_task_evidence_with_mismatched_stored_sha256_is_not_validated(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "demo").mkdir(parents=True)
+    registry = bootstrap_full_office(AgentRegistry())
+    bus = InternalMessageBus(tmp_path / "tasks.sqlite3")
+    runtime = WorkerRuntime(bus)
+    tasks = OrganizationTaskManager(bus)
+    registration = register_configured_readonly_workers(
+        runtime, environ=_configuration(workspace), registry=registry,
+    )
+    from core.organization.models import TaskStatus
+
+    tasks.create(Task(
+        "task:forged-hash", "Inventory", "mission:test", "Forged proof",
+        status=TaskStatus.COMPLETED,
+        assigned_agent="agent:repository-cartographer",
+        metadata={"worker_execution": {
+            "message_id": "msg:forged-hash",
+            "durable_receipt": True,
+            "result": {"status": "COMPLETED_READ_ONLY"},
+            "result_sha256": "0" * 64,
+        }},
+    ))
+    roster = _snapshot(registry, runtime, tasks, registration)
+    cartographer = next(
+        item for item in roster["agents"]
+        if item["agent_id"] == "agent:repository-cartographer"
+    )
+    assert cartographer["state"] == "READY"
+    assert cartographer["task_evidence"] is None
+    assert "no_task_evidence" in cartographer["reasons"]
     bus.close()

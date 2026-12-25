@@ -127,6 +127,7 @@ class DelegationEngine:
             return "capability_mismatch", "required_skills is empty; delegation never falls back to a generic agent"
         diagnostics = []
         registered_reasons: set[str] = set()
+        registered_reason_sets: list[set[str]] = []
         all_reasons: set[str] = set()
         registered_count = 0
         for agent in self.registry.list_agents():
@@ -137,9 +138,17 @@ class DelegationEngine:
                 if self.worker_runtime.has_handler(agent.agent_id):
                     registered_count += 1
                     registered_reasons.update(reasons)
+                    registered_reason_sets.append(set(reasons))
         if registered_count:
-            priority = ("capability_mismatch", "missing_permission", "not_configured", "no_registered_handler")
-            reason = next((item for item in priority if item in registered_reasons), "not_configured")
+            # Prefer the exact sole blocker of an otherwise compatible handler
+            # over unrelated mismatches from other registered handlers.
+            sole_blockers = [next(iter(item)) for item in registered_reason_sets if len(item) == 1]
+            if sole_blockers:
+                priority = ("missing_permission", "not_configured", "capability_mismatch", "no_registered_handler")
+                reason = next(item for item in priority if item in sole_blockers)
+            else:
+                priority = ("capability_mismatch", "missing_permission", "not_configured", "no_registered_handler")
+                reason = next((item for item in priority if item in registered_reasons), "not_configured")
         else:
             reason = "no_registered_handler" if "no_registered_handler" in all_reasons else "not_configured"
         if not diagnostics:
