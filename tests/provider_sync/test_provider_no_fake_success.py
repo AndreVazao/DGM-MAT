@@ -153,7 +153,10 @@ def test_paid_or_cloud_provider_never_becomes_routing_fallback():
         ))
 
 
-def test_unconfigured_ollama_reports_not_configured_without_network():
+def test_unconfigured_ollama_reports_not_configured_without_network(monkeypatch):
+    monkeypatch.delenv("DGM_OLLAMA_ENABLED", raising=False)
+    monkeypatch.delenv("DGM_OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("DGM_OLLAMA_MODEL", raising=False)
     provider = OllamaProvider()
     health = provider.check_health()
     assert health["available"] is False
