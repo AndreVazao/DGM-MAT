@@ -23,6 +23,7 @@ session_manager = LocalSessionManager(ttl_seconds=1800)
 EXTENSION_SESSION_SCOPES = frozenset({"browser-capture", "browser-consult-control"})
 extension_session_manager = LocalSessionManager(ttl_seconds=8 * 60 * 60)
 MOBILE_PAIR_CLIENT_IDS = frozenset({"dgm-mat-mobile-android", "dgm-mat-mobile-web"})
+LOCAL_REVIEW_CLIENT_ID = "dgm-mat-operator-review"
 _lock = threading.Lock()
 _attempts: dict[str, list[float]] = {}
 _RATE_WINDOW_SECONDS = 60.0
@@ -172,12 +173,18 @@ def pair_mobile_client(payload: PairingRequest, request: Request):
     """Exchange a short-lived PC-local pairing code for an allowlisted scoped client session."""
     global _pairing_digest, _pairing_expires_at
     # A pairing code must not let a remote caller choose a privileged client
-    # identity. The desktop cockpit uses the separate loopback-only bootstrap
-    # exchange; remote pairing is limited to the mobile and browser clients.
-    if payload.client_id != "dgm-mat-chrome-extension" and payload.client_id not in MOBILE_PAIR_CLIENT_IDS:
+    # identity. The review-page client is explicitly loopback-only; mobile and
+    # browser clients retain their existing narrow pairing scopes.
+    if (
+        payload.client_id != "dgm-mat-chrome-extension"
+        and payload.client_id not in MOBILE_PAIR_CLIENT_IDS
+        and payload.client_id != LOCAL_REVIEW_CLIENT_ID
+    ):
         raise HTTPException(status_code=400, detail="Unsupported pairing client.")
-    # Pairing-code issuance is loopback-only; redemption may come from the
-    # already paired mobile client over its trusted local/Tailscale path.
+    # The desktop review page is strictly loopback-only. Existing mobile
+    # pairing remains available to already paired clients over trusted paths.
+    if payload.client_id == LOCAL_REVIEW_CLIENT_ID and not _is_loopback(request):
+        raise HTTPException(status_code=403, detail="Operator review pairing is loopback-only.")
     _check_origin(request)
     client_key = "pair:" + (request.client.host if request.client else "unknown")
     _rate_limit(client_key)
@@ -198,6 +205,11 @@ def pair_mobile_client(payload: PairingRequest, request: Request):
         token, principal = extension_session_manager.create_session(
             subject=payload.client_id,
             scopes=set(EXTENSION_SESSION_SCOPES),
+        )
+    elif payload.client_id == LOCAL_REVIEW_CLIENT_ID:
+        token, principal = session_manager.create_session(
+            subject=payload.client_id,
+            scopes={"local-client", "operator"},
         )
     else:
         token, principal = session_manager.create_session(
