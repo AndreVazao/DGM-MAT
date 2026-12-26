@@ -93,16 +93,17 @@ async function createSession() {
   token = pairData.access_token;
   sessionStorage.setItem("dgm_operator_review_token", token);
 }
-async function api(path, options={}, retry=true) {
-  if (!token) await createSession();
+async function api(path, options={}) {
+  if (!token) throw new Error("Sessão não iniciada. Carrega em Ligar ao DGM-MAT neste computador.");
   const headers = new Headers(options.headers || {});
   headers.set("Authorization","Bearer " + token);
   if (options.body && !headers.has("Content-Type")) headers.set("Content-Type","application/json");
   let response = await rawFetch(path,{...options,headers});
-  if (response.status === 401 && retry) {
+  if (response.status === 401) {
     token = ""; sessionStorage.removeItem("dgm_operator_review_token");
-    await createSession();
-    return api(path,options,false);
+    $("connect-panel").hidden=false; $("workspace").hidden=true;
+    $("connect-button").disabled=false; $("connect-button").textContent="Ligar ao DGM-MAT neste computador";
+    throw new Error("A sessão local expirou. Carrega novamente em Ligar para continuares.");
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.detail?.message || data.detail || ("Pedido recusado (" + response.status + ")."));
