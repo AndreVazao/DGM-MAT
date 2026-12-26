@@ -292,7 +292,7 @@ def get_patch_proposal(proposal_id: str, request: Request):
     approval_audit = _approval_audit_read_only(row["approval_id"], principal["subject"]) if row["approval_id"] else []
     try:
         project = _allowlisted_projects().get(row["project_id"], {})
-        available_test_paths = [p for p in project.get("test_files", []) if isinstance(p, str)][:20]
+        available_test_paths = [p for p in project.get("test_files", []) if isinstance(p, str) and p in payload.get("source_sha256", {})][:20]
     except HTTPException:
         available_test_paths = []
     execution_data = dict(execution) if execution is not None else None
