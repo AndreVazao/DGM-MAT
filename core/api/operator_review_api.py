@@ -50,7 +50,12 @@ button:disabled{opacity:.45;cursor:not-allowed}
 <header><h1>DGM-MAT · Revisão de alterações</h1><p>Área privada deste computador · propostas, autorização e testes</p></header>
 <main>
 <div class="notice"><strong>Importante:</strong> ler uma proposta não altera nada. Ao escolher SIM, o DGM-MAT só pode aplicar a alteração numa cópia isolada. O projeto original não é modificado. Os testes são uma ação separada e ficam registados.</div>
-<div class="layout">
+<section id="connect-panel" class="panel" style="padding:20px;margin-bottom:18px">
+<p>Para começar, confirma que estás a abrir esta página no teu próprio computador.</p>
+<button id="connect-button" type="button" class="action run">Ligar ao DGM-MAT neste computador</button>
+<p id="connect-message" class="meta">A sessão só é iniciada quando carregares neste botão.</p>
+</section>
+<div class="layout" id="workspace" hidden>
 <section class="panel"><h2>Propostas recentes</h2><div id="proposal-list"><p class="meta">A ligar ao DGM-MAT local…</p></div></section>
 <section class="panel"><div id="empty">Escolhe uma proposta na lista para veres o que vai mudar.</div><div id="detail" hidden>
 <h2 id="title">Proposta</h2><p class="meta" id="meta"></p>
@@ -236,10 +241,20 @@ async function runTests() {
   } catch(error) { message(error.message,true); await showProposal(selectedId); }
 }
 async function start() {
-  try { await createSession(); await loadList(false); }
-  catch(error) { message(error.message,true); $("proposal-list").textContent=error.message; }
+  const button=$("connect-button");
+  button.disabled=true; button.textContent="A ligar…";
+  $("connect-message").textContent="A criar uma sessão local de curta duração…";
+  try {
+    if (!token) await createSession();
+    await loadList(false);
+    $("connect-panel").hidden=true;
+    $("workspace").hidden=false;
+  } catch(error) {
+    $("connect-message").textContent=error.message;
+    button.disabled=false; button.textContent="Tentar novamente";
+  }
 }
-start();
+$("connect-button").addEventListener("click",start);
 })();
 </script>
 </body>
