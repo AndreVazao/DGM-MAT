@@ -1,6 +1,6 @@
 """Local OPERATOR API for durable read-only patch proposals and exact-hash owner approval."""
 from __future__ import annotations
-import hashlib, json, os, sqlite3, uuid
+import hashlib, json, os, sqlite3, threading, uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +13,24 @@ from core.execution_fabric.transactional_isolated_patch_applier import Transacti
 from core.execution_fabric.isolated_copy_test_runner import IsolatedCopyTestRunner
 
 router = APIRouter(prefix="/operator/patch-proposals", tags=["operator-patch-proposals"])
+
+# Executions running in this process. Recovery reconciles only interrupted
+# work: a live apply/test in this process must never be "recovered" under
+# itself. A crash clears the registry with the process.
+_ACTIVE_EXECUTIONS: set[str] = set()
+_ACTIVE_LOCK = threading.Lock()
+
+def _mark_active(proposal_id: str) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_EXECUTIONS.add(proposal_id)
+
+def _unmark_active(proposal_id: str) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_EXECUTIONS.discard(proposal_id)
+
+def _is_active(proposal_id: str) -> bool:
+    with _ACTIVE_LOCK:
+        return proposal_id in _ACTIVE_EXECUTIONS
 
 class ProposalCreate(BaseModel):
     project_id: str = Field(min_length=1, max_length=64)
@@ -394,6 +412,7 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
             )
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_STARTED")
             db.commit()
+            _mark_active(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -440,10 +459,13 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
         execution_status = "APPLY_FAILED"
     try:
         with _connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING'",
                 (execution_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
-            )
+            ).rowcount
+            if changed != 1:
+                _unmark_active(proposal_id)
+                raise HTTPException(status_code=503, detail="Execution state changed during apply; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_" + execution_status, str(result_data.get("error_code") or ""))
             approval_state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
             if status == "rejected_before_consumption" and approval_state is not None and approval_state["status"] == "EXPIRED":
@@ -451,7 +473,9 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
                 db.execute("UPDATE dgm_owner_patch_proposals SET status='PROPOSED',approval_id=NULL,confirmed_at_utc=NULL WHERE proposal_id=?", (proposal_id,))
                 _audit(db, proposal_id, principal["subject"], "APPROVAL_EXPIRED_RECONFIRM_REQUIRED", "expiry_race")
     except sqlite3.Error:
+        _unmark_active(proposal_id)
         raise HTTPException(status_code=503, detail="Apply result could not be durably recorded; inspect the applier evidence before retrying.")
+    _unmark_active(proposal_id)
     if execution_status == "APPLIED":
         return {"proposal_id": proposal_id, "status": execution_status, "apply_result": result_data, "tests_started": False}
     code = 409 if execution_status == "REJECTED" else 503
@@ -477,20 +501,30 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
             if len(set(selected)) != len(selected) or any(path not in allowed_tests for path in selected):
                 raise HTTPException(status_code=403, detail="Requested tests exceed the host test-file allowlist.")
             execution = _execution_read(db, proposal_id)
-            if execution is None or execution["status"] != "APPLIED" or not execution["apply_result_json"]:
-                raise HTTPException(status_code=409, detail="Tests require a successfully applied isolated copy.")
+            if execution is None or execution["status"] not in {"APPLIED", "TEST_UNAVAILABLE"} or not execution["apply_result_json"]:
+                raise HTTPException(status_code=409, detail="Tests require an applied copy or retryable TEST_UNAVAILABLE result.")
+            retrying_unavailable = execution["status"] == "TEST_UNAVAILABLE"
             apply_result = json.loads(execution["apply_result_json"])
             payload = _verified_payload(row)
             if any(path not in payload["source_sha256"] for path in selected):
                 raise HTTPException(status_code=403, detail="Every selected test must be part of the verified applied-copy manifest.")
+            try:
+                bound_destination, bound_evidence, bound_source = _bound_execution_paths(project, proposal_id, execution)
+                applied_manifest = _read_execution_json(bound_evidence / "manifest.json")
+                verified_apply = _verify_applied_manifest(row, project, execution, applied_manifest)
+                if verified_apply["after_sha256"] != apply_result.get("after_sha256"):
+                    raise ValueError("execution_apply_hashes_disagree")
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail={"status": "TEST_RECOVERY_REQUIRED", "reason": type(exc).__name__}) from None
             changed = db.execute(
-                "UPDATE dgm_owner_patch_executions SET status='TESTING',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLIED' AND test_result_json IS NULL",
-                (proposal_id,),
+                "UPDATE dgm_owner_patch_executions SET status='TESTING',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status=?",
+                (proposal_id, execution["status"]),
             ).rowcount
             if changed != 1:
                 raise HTTPException(status_code=409, detail="A test run already exists or another request claimed it.")
-            _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_STARTED", ",".join(selected))
+            _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RETRY_STARTED" if retrying_unavailable else "PATCH_TESTS_STARTED", ",".join(selected))
             db.commit()
+            _mark_active(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -498,12 +532,24 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
 
     try:
         runner = IsolatedCopyTestRunner(timeout_seconds=int(project.get("test_timeout_seconds", 120)))
+        # A recovered run may already have persisted a result file that was
+        # not adopted; never overwrite evidence, pick the first free name.
+        result_filename = None
+        for attempt in range(0, 101):
+            candidate = "test-run-result.json" if attempt == 0 else f"test-run-result-retry-{attempt}.json"
+            candidate_path = bound_evidence / candidate
+            if not candidate_path.exists() and not candidate_path.is_symlink():
+                result_filename = candidate
+                break
+        if result_filename is None:
+            raise RuntimeError("test_result_retry_budget_exhausted")
         result = runner.run(
-            execution["evidence_directory"], selected,
+            bound_evidence, selected,
             expected_proposal_sha256=row["proposal_sha256"],
             expected_file_sha256=apply_result["after_sha256"],
-            expected_source_root=project["repo_root"],
-            expected_destination=execution["destination"],
+            expected_source_root=bound_source,
+            expected_destination=bound_destination,
+            result_filename=result_filename,
         )
         result_data = asdict(result)
     except Exception as exc:
@@ -523,13 +569,18 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
         final_status = "TEST_UNAVAILABLE"
     try:
         with _connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
                 (final_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
-            )
+            ).rowcount
+            if changed != 1:
+                _unmark_active(proposal_id)
+                raise HTTPException(status_code=503, detail="Execution state changed during tests; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_" + final_status, str(result_data.get("error_code") or ""))
     except sqlite3.Error:
+        _unmark_active(proposal_id)
         raise HTTPException(status_code=503, detail="Test result could not be durably recorded; do not infer success.")
+    _unmark_active(proposal_id)
     return {"proposal_id": proposal_id, "status": final_status, "test_result": result_data}
 
 
@@ -555,3 +606,311 @@ def get_patch_execution(proposal_id: str, request: Request):
         "apply_result": json.loads(execution["apply_result_json"]) if execution["apply_result_json"] else None,
         "test_result": json.loads(execution["test_result_json"]) if execution["test_result_json"] else None,
     }
+
+
+
+def _read_execution_json(path: Path, *, maximum: int = 262144) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("evidence_file_missing_or_symlink")
+    raw = path.read_bytes()
+    if len(raw) > maximum:
+        raise ValueError("evidence_file_too_large")
+    value = json.loads(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("evidence_json_shape_invalid")
+    return value
+
+
+def _bound_execution_paths(project: dict[str, Any], proposal_id: str, execution) -> tuple[Path, Path, Path]:
+    destination_root, evidence_root = _execution_roots(project, project["repo_root"])
+    destination = destination_root / proposal_id
+    evidence = evidence_root / proposal_id
+    if Path(execution["destination"]) != destination or Path(execution["evidence_directory"]) != evidence:
+        raise ValueError("execution_paths_not_host_allowlisted")
+    if destination.is_symlink() or evidence.is_symlink():
+        raise ValueError("execution_path_symlink")
+    return destination, evidence, Path(project["repo_root"]).resolve(strict=True)
+
+
+def _verify_recovery_manifest_binding(row, project: dict[str, Any], execution, manifest: dict[str, Any]) -> tuple[Path, Path, Path]:
+    destination, evidence, source = _bound_execution_paths(project, row["proposal_id"], execution)
+    with _connect_read_only() as approval_db:
+        approval = approval_db.execute(
+            "SELECT proposal_sha256,base_sha256,context_sha256,project_id,repository_identity,operator_id,status FROM patch_approvals WHERE approval_id=?",
+            (row["approval_id"],),
+        ).fetchone()
+    if (
+        approval is None or approval["status"] != "CONSUMED"
+        or approval["proposal_sha256"] != row["proposal_sha256"]
+        or approval["base_sha256"] != row["base_sha256"]
+        or approval["context_sha256"] != row["context_sha256"]
+        or approval["project_id"] != row["project_id"]
+        or approval["repository_identity"] != row["repository_id"]
+        or approval["operator_id"] != row["operator_id"]
+    ):
+        raise ValueError("approval_consumption_ledger_not_verified")
+    payload = _verified_payload(row)
+    expected_hashes = payload.get("source_sha256")
+    files = manifest.get("files")
+    if (
+        manifest.get("schema_version") != 1
+        or manifest.get("approval_consumed") is not True
+        or manifest.get("approval_id") != row["approval_id"]
+        or manifest.get("proposal_sha256") != row["proposal_sha256"]
+        or manifest.get("base_sha256") != row["base_sha256"]
+        or manifest.get("context_sha256") != row["context_sha256"]
+        or manifest.get("project_id") != row["project_id"]
+        or manifest.get("repository_id") != row["repository_id"]
+        or Path(manifest.get("source_root", "")).resolve(strict=True) != source
+        or Path(manifest.get("destination", "")).resolve(strict=False) != destination
+        or not isinstance(expected_hashes, dict)
+        or not isinstance(files, dict) or set(files) != set(expected_hashes)
+    ):
+        raise ValueError("recovery_manifest_binding_mismatch")
+    for relative, expected in expected_hashes.items():
+        item = files.get(relative)
+        if not isinstance(item, dict) or item.get("before_sha256") != expected or item.get("backup") != "backup/" + relative:
+            raise ValueError("recovery_manifest_file_binding_mismatch")
+        original = source
+        for part in Path(relative).parts:
+            original = original / part
+            if original.is_symlink():
+                raise ValueError("original_source_symlink")
+        if not original.is_file() or hashlib.sha256(original.read_bytes()).hexdigest() != expected:
+            raise ValueError("original_checkout_hash_changed")
+    return destination, evidence, source
+
+
+def _verify_applied_manifest(row, project: dict[str, Any], execution, manifest: dict[str, Any]) -> dict[str, Any]:
+    destination, evidence, source = _verify_recovery_manifest_binding(row, project, execution, manifest)
+    if manifest.get("status") != "APPLIED":
+        raise ValueError("applied_manifest_status_invalid")
+    final_hashes = manifest.get("final_sha256")
+    files = manifest.get("files")
+    if not isinstance(final_hashes, dict) or set(final_hashes) != set(files):
+        raise ValueError("applied_manifest_hashes_missing")
+    allowed_tests = project.get("test_files")
+    if not isinstance(allowed_tests, list):
+        raise ValueError("test_allowlist_missing")
+    selected = [p for p in allowed_tests if isinstance(p, str) and p in final_hashes]
+    if not selected:
+        raise ValueError("no_allowlisted_test_in_applied_manifest")
+    _, _, _, _, normalized, _, copy_sha = IsolatedCopyTestRunner()._load_copy(
+        evidence, [selected[0]], row["proposal_sha256"], final_hashes, source, destination,
+    )
+    if normalized != final_hashes:
+        raise ValueError("applied_manifest_file_set_mismatch")
+    before = {}
+    for relative, item in files.items():
+        if not isinstance(item, dict) or item.get("backup_complete") is not True:
+            raise ValueError("applied_backup_incomplete")
+        before[relative] = item.get("before_sha256")
+    return {
+        "status": "applied_to_isolated_copy", "approval_id": row["approval_id"],
+        "approval_consumed": True, "destination": str(destination),
+        "evidence_directory": str(evidence), "changed_files": manifest.get("changed_files", []),
+        "before_sha256": before, "after_sha256": dict(final_hashes),
+        "error_code": None, "rollback_verified": None, "copy_sha256": copy_sha,
+    }
+
+
+def _verify_rollback_manifest(row, project: dict[str, Any], execution, manifest: dict[str, Any]) -> dict[str, Any]:
+    destination, evidence, source = _verify_recovery_manifest_binding(row, project, execution, manifest)
+    if (
+        manifest.get("status") != "ROLLED_BACK"
+        or manifest.get("rollback") != {"attempted": True, "verified": True}
+        or not destination.is_dir()
+    ):
+        raise ValueError("rollback_manifest_binding_mismatch")
+    identity = manifest.get("destination_identity")
+    current = destination.stat()
+    if not isinstance(identity, dict) or identity.get("device") != current.st_dev or identity.get("inode") != current.st_ino:
+        raise ValueError("rollback_destination_identity_mismatch")
+    files = manifest["files"]
+    for relative, item in files.items():
+        if item.get("backup_complete") is not True:
+            raise ValueError("rollback_backup_incomplete")
+        before = item.get("before_sha256")
+        for path in (evidence / item["backup"], destination / relative, source / relative):
+            if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != before:
+                raise ValueError("rollback_hash_not_verified")
+    return {
+        "status": "approval_consumed_apply_failed", "approval_id": row["approval_id"],
+        "approval_consumed": True, "destination": str(destination),
+        "evidence_directory": str(evidence), "changed_files": [],
+        "before_sha256": {p: item["before_sha256"] for p, item in files.items()},
+        "after_sha256": {}, "error_code": manifest.get("error_code") or "recovered_rollback",
+        "rollback_verified": True,
+    }
+
+
+def _verified_runner_result(row, project: dict[str, Any], execution, manifest: dict[str, Any], result_path: Path) -> dict[str, Any]:
+    destination, evidence, source = _bound_execution_paths(project, row["proposal_id"], execution)
+    result = _read_execution_json(result_path, maximum=65536)
+    try:
+        result_path.resolve(strict=True).relative_to(evidence.resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("runner_result_outside_evidence") from None
+    if (
+        result.get("proposal_sha256") != row["proposal_sha256"]
+        or result.get("result_file") != str(result_path)
+        or result.get("status") not in {"passed", "failed", "timed_out", "runner_error", "network_isolation_unavailable", "refused"}
+        or not isinstance(result.get("test_paths"), list) or not result["test_paths"]
+    ):
+        raise ValueError("runner_result_binding_invalid")
+    apply_result = _verify_applied_manifest(row, project, execution, manifest)
+    test_paths = result["test_paths"]
+    if any(path not in project.get("test_files", []) for path in test_paths):
+        raise ValueError("runner_result_test_allowlist_mismatch")
+    _, _, _, _, _, _, copy_sha = IsolatedCopyTestRunner()._load_copy(
+        evidence, test_paths, row["proposal_sha256"], apply_result["after_sha256"], source, destination,
+    )
+    if result.get("copy_sha256") != copy_sha:
+        raise ValueError("runner_result_copy_hash_unverified")
+    if result["status"] in {"passed", "failed", "timed_out"} and result.get("post_run_copy_sha256") != copy_sha:
+        raise ValueError("runner_result_post_run_copy_hash_unverified")
+    if result["status"] in {"runner_error", "network_isolation_unavailable", "refused"} and result.get("post_run_copy_sha256") not in {None, copy_sha}:
+        raise ValueError("runner_result_post_run_copy_hash_invalid")
+    if result["status"] in {"passed", "failed", "timed_out"} and not str(result.get("network_isolation", "")).startswith("linux_bwrap_"):
+        raise ValueError("runner_network_isolation_not_proven")
+    return result
+
+
+def _approval_consumed_state(row) -> bool | None:
+    try:
+        with _connect_read_only() as db:
+            state = db.execute(
+                "SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)
+            ).fetchone()
+    except Exception:
+        return None
+    if state is None:
+        return None
+    return state["status"] == "CONSUMED"
+
+
+@router.post("/{proposal_id}/recover")
+def recover_patch_execution(proposal_id: str, request: Request):
+    principal = _operator(request)
+    projects = _allowlisted_projects()
+    _initialize()
+    try:
+        with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            execution = _execution_read(db, proposal_id)
+            if execution is None:
+                raise HTTPException(status_code=409, detail="No interrupted execution exists.")
+            project = projects.get(row["project_id"])
+            if not isinstance(project, dict) or project.get("repository_id") != row["repository_id"]:
+                raise HTTPException(status_code=403, detail="Project/repository is no longer host-allowlisted.")
+            if _is_active(proposal_id):
+                raise HTTPException(status_code=409, detail="Execution is still running in this process; recovery only reconciles interrupted work.")
+            if execution["status"] in {"APPLYING", "RECOVERY_REQUIRED", "APPLY_RECOVERY_REQUIRED", "ROLLBACK_FAILED"}:
+                try:
+                    destination, evidence, _ = _bound_execution_paths(project, proposal_id, execution)
+                    if not (evidence / "manifest.json").exists():
+                        # Crash before the applier wrote its journal. Only a
+                        # still-pending approval with no copy is retryable;
+                        # never claim consumption that did not happen.
+                        consumed = _approval_consumed_state(row)
+                        if consumed is False and not destination.exists() and not destination.is_symlink():
+                            db.execute("DELETE FROM dgm_owner_patch_executions WHERE proposal_id=? AND status=?", (proposal_id, execution["status"]))
+                            _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RECOVERED_NOT_STARTED")
+                            db.commit()
+                            return {"proposal_id": proposal_id, "status": "REJECTED", "retry_ready": True,
+                                    "apply_result": {"status": "not_started_before_consumption",
+                                                     "approval_id": row["approval_id"],
+                                                     "approval_consumed": False, "success": False}}
+                        raise ValueError("recovery_manifest_missing")
+                    manifest = _read_execution_json(evidence / "manifest.json")
+                    _verify_recovery_manifest_binding(row, project, execution, manifest)
+                    if manifest.get("status") == "APPLIED":
+                        recovered_apply = _verify_applied_manifest(row, project, execution, manifest)
+                        recovered_status = "APPLIED"
+                    elif manifest.get("status") == "ROLLED_BACK":
+                        recovered_apply = _verify_rollback_manifest(row, project, execution, manifest)
+                        recovered_status = "ROLLED_BACK"
+                    else:
+                        recovery = TransactionalIsolatedPatchApplier.recover_interrupted(evidence)
+                        recovered_apply = asdict(recovery)
+                        if recovery.rollback_verified is True:
+                            recovered_status = "ROLLED_BACK"
+                        elif recovery.rollback_verified is False:
+                            recovered_status = "ROLLBACK_FAILED"
+                        else:
+                            recovered_status = "APPLY_FAILED_BEFORE_WRITE"
+                except Exception as exc:
+                    recovered_status = "APPLY_RECOVERY_REQUIRED"
+                    recovered_apply = {
+                        "status": "recovery_unverified", "approval_id": row["approval_id"],
+                        "approval_consumed": _approval_consumed_state(row), "destination": execution["destination"],
+                        "evidence_directory": execution["evidence_directory"],
+                        "changed_files": [], "before_sha256": {}, "after_sha256": {},
+                        "error_code": type(exc).__name__, "rollback_verified": None, "success": False,
+                    }
+                db.execute(
+                    "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status=?",
+                    (recovered_status, json.dumps(recovered_apply, ensure_ascii=False, sort_keys=True), proposal_id, execution["status"]),
+                )
+                _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_RECOVERED_" + recovered_status)
+                db.commit()
+                return {"proposal_id": proposal_id, "status": recovered_status, "apply_result": recovered_apply, "tests_started": False}
+            if execution["status"] in {"TESTING", "TEST_UNAVAILABLE", "TEST_RECOVERY_REQUIRED"}:
+                try:
+                    _, evidence, _ = _bound_execution_paths(project, proposal_id, execution)
+                    manifest = _read_execution_json(evidence / "manifest.json")
+                    _verify_recovery_manifest_binding(row, project, execution, manifest)
+                    if manifest.get("status") != "APPLIED":
+                        raise ValueError("applied_copy_evidence_missing")
+                    if execution["status"] == "TESTING":
+                        previous_result = json.loads(execution["test_result_json"]) if execution["test_result_json"] else None
+                        previous_path = previous_result.get("result_file") if isinstance(previous_result, dict) else None
+                        candidates = sorted(
+                            (p for p in evidence.glob("test-run-result*.json") if str(p) != previous_path),
+                            key=lambda p: (p.stat().st_mtime_ns if p.exists() and not p.is_symlink() else 0, p.name),
+                            reverse=True,
+                        )
+                        result_path = candidates[0] if candidates else None
+                        recovered_result_status = None
+                        if result_path is not None and (result_path.exists() or result_path.is_symlink()):
+                            # Binding/copy are verified, but a persisted
+                            # result's exit/stdout cannot be authenticated:
+                            # never adopt passed/failed from evidence alone.
+                            # The copy is reopened and tests rerun for real.
+                            recovered_result_status = _verified_runner_result(
+                                row, project, execution, manifest, result_path)["status"]
+                        _verify_applied_manifest(row, project, execution, manifest)
+                        retry_status = "TEST_UNAVAILABLE" if previous_result is not None else "APPLIED"
+                        retry_json = json.dumps(previous_result, ensure_ascii=False, sort_keys=True) if previous_result is not None else None
+                        db.execute(
+                            "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
+                            (retry_status, retry_json, proposal_id),
+                        )
+                        _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RECOVERED_RETRYABLE")
+                        db.commit()
+                        return {"proposal_id": proposal_id, "status": retry_status, "retry_ready": True,
+                                "reapplied": False, "recovered_result_status": recovered_result_status,
+                                "recovered_result_adopted": False}
+                    _verify_applied_manifest(row, project, execution, manifest)
+                    if execution["status"] == "TEST_RECOVERY_REQUIRED":
+                        db.execute(
+                            "UPDATE dgm_owner_patch_executions SET status='TEST_UNAVAILABLE',test_result_json=NULL,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TEST_RECOVERY_REQUIRED'",
+                            (proposal_id,),
+                        )
+                        _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RECOVERED_RETRYABLE")
+                    db.commit()
+                    return {"proposal_id": proposal_id, "status": "TEST_UNAVAILABLE", "retry_ready": True, "reapplied": False}
+                except Exception as exc:
+                    db.execute(
+                        "UPDATE dgm_owner_patch_executions SET status='TEST_RECOVERY_REQUIRED',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status IN ('TESTING','TEST_UNAVAILABLE','TEST_RECOVERY_REQUIRED')",
+                        (proposal_id,),
+                    )
+                    _audit(db, proposal_id, principal["subject"], "PATCH_TEST_RECOVERY_REQUIRED", type(exc).__name__)
+                    db.commit()
+                    return {"proposal_id": proposal_id, "status": "TEST_RECOVERY_REQUIRED", "retry_ready": False, "error_code": type(exc).__name__}
+            raise HTTPException(status_code=409, detail="Execution state is not interrupted or retryable.")
+    except HTTPException:
+        raise
+    except (OSError, sqlite3.Error):
+        raise HTTPException(status_code=503, detail="Recovery ledger unavailable; no success was inferred.") from None

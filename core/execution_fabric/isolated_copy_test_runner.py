@@ -507,8 +507,16 @@ class IsolatedCopyTestRunner:
         return (124 if timed_out else int(process.returncode or 0), stdout, stderr, truncated, duration)
 
     @staticmethod
-    def _persist(evidence: Path, result: IsolatedTestRunResult) -> str:
-        target = evidence / "test-run-result.json"
+    def _persist(
+        evidence: Path, result: IsolatedTestRunResult,
+        filename: str = "test-run-result.json",
+    ) -> str:
+        if (
+            not isinstance(filename, str) or Path(filename).name != filename
+            or not filename.startswith("test-run-result") or not filename.endswith(".json")
+        ):
+            raise IsolatedCopyRunnerError("test_result_filename_invalid")
+        target = evidence / filename
         if target.exists() or target.is_symlink():
             raise IsolatedCopyRunnerError("test_result_already_exists")
         payload = _canonical(asdict(result)) + b"\n"
@@ -554,8 +562,14 @@ class IsolatedCopyTestRunner:
         expected_file_sha256: dict[str, str],
         expected_source_root: str | Path,
         expected_destination: str | Path,
+        result_filename: str = "test-run-result.json",
     ) -> IsolatedTestRunResult:
         """Run only against hashes supplied from the in-memory apply result."""
+        if (
+            not isinstance(result_filename, str) or Path(result_filename).name != result_filename
+            or not result_filename.startswith("test-run-result") or not result_filename.endswith(".json")
+        ):
+            raise IsolatedCopyRunnerError("test_result_filename_invalid")
         started = time.monotonic()
         evidence = None
         mountpoint = None
@@ -566,15 +580,14 @@ class IsolatedCopyTestRunner:
                 evidence_directory, test_paths, expected_proposal_sha256, expected_file_sha256,
                 expected_source_root, expected_destination,
             )
+            target_result = evidence / result_filename
+            if target_result.exists() or target_result.is_symlink():
+                raise IsolatedCopyRunnerError("test_result_already_exists")
             if sys.platform != "linux":
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
             bwrap = self._trusted_bwrap()
             if not bwrap:
                 raise IsolatedCopyRunnerError("network_isolation_unavailable")
-            if (evidence / "test-run-result.json").exists() or (
-                evidence / "test-run-result.json"
-            ).is_symlink():
-                raise IsolatedCopyRunnerError("test_result_already_exists")
             parent_inode = os.stat("/proc/self/ns/net").st_ino
             mountpoint = self._create_mountpoint(evidence, copy, source)
             prefix = self._sandbox_prefix(
@@ -632,14 +645,14 @@ class IsolatedCopyTestRunner:
                     )
         if evidence is not None:
             try:
-                path = str(evidence / "test-run-result.json")
+                path = str(evidence / result_filename)
                 result = IsolatedTestRunResult(
                     result.status, result.proposal_sha256, result.copy_sha256,
                     result.post_run_copy_sha256, result.test_paths, result.exit_code,
                     result.stdout, result.stderr, result.output_truncated,
                     result.duration_ms, result.network_isolation, path, result.error_code,
                 )
-                self._persist(evidence, result)
+                self._persist(evidence, result, result_filename)
             except (OSError, IsolatedCopyRunnerError):
                 result = IsolatedTestRunResult(
                     result.status, result.proposal_sha256, result.copy_sha256,

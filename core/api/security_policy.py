@@ -48,6 +48,8 @@ ROUTE_CLASSIFICATIONS: tuple[RouteClassification, ...] = (
     RouteClassification(("POST",), "/operator/patch-proposals/{proposal_id}/apply", SecurityScope.OPERATOR, "Consumes one current owner approval and applies only to a new host-allowlisted isolated copy."),
     RouteClassification(("POST",), "/operator/patch-proposals/{proposal_id}/tests", SecurityScope.OPERATOR, "Runs only host-allowlisted pytest files in the verified isolated copy."),
     RouteClassification(("GET",), "/operator/patch-proposals/{proposal_id}/execution", SecurityScope.OPERATOR, "Reads durable apply/test execution state and evidence."),
+    RouteClassification(("POST",), "/operator/patch-proposals/{proposal_id}/recover", SecurityScope.OPERATOR, "Reconciles interrupted isolated apply/test execution only from verified journal, manifest and runner evidence."),
+
 
     RouteClassification(("GET",), "/recovery/status", SecurityScope.OPERATOR, "Read-only recovery ledger progress; no provider access or deletion."),
     RouteClassification(("GET",), "/recovery/github-references", SecurityScope.OPERATOR, "Read-only inventory of GitHub repository links extracted from archived conversations, with source provenance."),
