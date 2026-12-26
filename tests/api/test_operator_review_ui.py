@@ -41,7 +41,9 @@ def test_review_page_is_loopback_only_and_has_no_external_resources():
     assert denied.status_code == 403
 
 
-def test_operator_review_pairing_grants_operator_only_to_loopback_client():
+def test_operator_review_pairing_grants_operator_only_to_loopback_client(monkeypatch):
+    from core.api import local_auth_api
+    monkeypatch.setattr(local_auth_api, "_attempts", {})
     app = _app()
     local = TestClient(app, client=("127.0.0.1", 43113))
     issued = local.get("/auth/pairing-code")
