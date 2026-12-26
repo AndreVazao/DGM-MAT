@@ -636,3 +636,35 @@ def test_http_recover_refuses_execution_still_running_in_process(owner_api, monk
     assert response.status_code == 409
     state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
     assert state["status"] == "TESTING"
+
+
+def test_http_owner_can_list_only_own_recent_proposals(owner_api, monkeypatch):
+    client, owner, reader, _, _ = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    created = create(client, owner).json()
+    response = client.get("/operator/patch-proposals?limit=20", headers=owner)
+    assert response.status_code == 200
+    assert response.json()["count"] == 1
+    assert response.json()["proposals"][0]["proposal_id"] == created["proposal_id"]
+    assert client.get("/operator/patch-proposals", headers=reader).json()["count"] == 0
+
+
+def test_http_owner_rejection_is_durable_and_prevents_confirmation(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    data = create(client, owner).json()
+    original = (tmp_path / "repo" / "src" / "module.py").read_text(encoding="utf-8")
+    rejected = client.post(f"/operator/patch-proposals/{data['proposal_id']}/reject", headers=owner)
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "REJECTED"
+    detail = client.get(f"/operator/patch-proposals/{data['proposal_id']}", headers=owner).json()
+    assert detail["status"] == "REJECTED"
+    assert detail["audit"][-1]["event_type"] == "OWNER_REJECTED"
+    confirmation_response = client.post(
+        f"/operator/patch-proposals/{data['proposal_id']}/confirm",
+        headers=owner,
+        json=confirmation(data),
+    )
+    assert confirmation_response.status_code == 409
+    assert (tmp_path / "repo" / "src" / "module.py").read_text(encoding="utf-8") == original
+    assert client.post(f"/operator/patch-proposals/{data['proposal_id']}/reject", headers=owner).status_code == 409
