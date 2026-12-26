@@ -173,8 +173,8 @@ def pair_mobile_client(payload: PairingRequest, request: Request):
     """Exchange a short-lived PC-local pairing code for an allowlisted scoped client session."""
     global _pairing_digest, _pairing_expires_at
     # A pairing code must not let a remote caller choose a privileged client
-    # identity. The desktop cockpit uses the separate loopback-only bootstrap
-    # exchange; remote pairing is limited to the mobile and browser clients.
+    # identity. The review-page client is explicitly loopback-only; mobile and
+    # browser clients retain their existing narrow pairing scopes.
     if (
         payload.client_id != "dgm-mat-chrome-extension"
         and payload.client_id not in MOBILE_PAIR_CLIENT_IDS
