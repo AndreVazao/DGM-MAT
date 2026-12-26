@@ -231,6 +231,47 @@ def create_patch_proposal(body: ProposalCreate, request: Request):
         raise HTTPException(status_code=503, detail="Proposal could not be durably saved; no confirmation was created.") from None
     return {"proposal_id": proposal_id, "status": "PROPOSED", "proposal_sha256": proposal.proposal_sha256, "base_sha256": proposal.base_sha256, "context_sha256": context_hash, "proposal": payload, "saved": True, "read_only": True, "applied": False}
 
+
+@router.get("")
+def list_patch_proposals(request: Request, limit: int = 50):
+    """List recent proposals belonging only to the authenticated local operator."""
+    principal = _operator(request)
+    if not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 100.")
+    try:
+        with _connect_read_only() as db:
+            rows = db.execute(
+                """SELECT * FROM dgm_owner_patch_proposals
+                   WHERE operator_id=? ORDER BY created_at_utc DESC LIMIT ?""",
+                (principal["subject"], limit),
+            ).fetchall()
+            items = []
+            for row in rows:
+                payload = _verified_payload(row)
+                events = db.execute(
+                    "SELECT event_type FROM dgm_owner_patch_proposal_events WHERE proposal_id=? ORDER BY event_id",
+                    (row["proposal_id"],),
+                ).fetchall()
+                execution = db.execute(
+                    "SELECT status FROM dgm_owner_patch_executions WHERE proposal_id=?",
+                    (row["proposal_id"],),
+                ).fetchone()
+                rejected = any(event["event_type"] == "OWNER_REJECTED" for event in events)
+                items.append({
+                    "proposal_id": row["proposal_id"],
+                    "status": "REJECTED" if rejected else row["status"],
+                    "project_id": row["project_id"],
+                    "objective": str(payload.get("objective") or "Objetivo não indicado")[:500],
+                    "files": sorted(payload.get("source_sha256", {}).keys())[:20],
+                    "created_at_utc": row["created_at_utc"],
+                    "execution_status": execution["status"] if execution else None,
+                })
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Proposal ledger unavailable.") from None
+    return {"proposals": items, "count": len(items)}
+
 @router.get("/{proposal_id}")
 def get_patch_proposal(proposal_id: str, request: Request):
     principal = _operator(request)
@@ -247,19 +288,59 @@ def get_patch_proposal(proposal_id: str, request: Request):
     except sqlite3.Error:
         raise HTTPException(status_code=404, detail="Proposal not found.") from None
     payload = _verified_payload(row)
+    rejected = any(event["event_type"] == "OWNER_REJECTED" for event in events)
     approval_audit = _approval_audit_read_only(row["approval_id"], principal["subject"]) if row["approval_id"] else []
+    try:
+        project = _allowlisted_projects().get(row["project_id"], {})
+        available_test_paths = [p for p in project.get("test_files", []) if isinstance(p, str)][:20]
+    except HTTPException:
+        available_test_paths = []
     execution_data = dict(execution) if execution is not None else None
     if execution_data:
         for key in ("apply_result_json", "test_result_json"):
             raw = execution_data.pop(key, None)
             execution_data[key.removesuffix("_json")] = json.loads(raw) if raw else None
     applied = bool(execution_data and execution_data.get("status") in {"APPLIED", "TESTING", "TEST_PASSED", "TEST_FAILED", "TEST_UNAVAILABLE"})
-    return {"proposal_id": row["proposal_id"], "status": row["status"], "proposal_sha256": row["proposal_sha256"], "base_sha256": row["base_sha256"], "context_sha256": row["context_sha256"], "proposal": payload, "approval_id": row["approval_id"], "audit": [dict(event) for event in events], "approval_audit": approval_audit, "execution": execution_data, "applied": applied, "execution_started": execution_data is not None}
+    return {"proposal_id": row["proposal_id"], "status": "REJECTED" if rejected else row["status"], "proposal_sha256": row["proposal_sha256"], "base_sha256": row["base_sha256"], "context_sha256": row["context_sha256"], "proposal": payload, "approval_id": row["approval_id"], "audit": [dict(event) for event in events], "approval_audit": approval_audit, "execution": execution_data, "applied": applied, "execution_started": execution_data is not None, "available_test_paths": available_test_paths}
 
 @router.get("/{proposal_id}/audit")
 def get_patch_proposal_audit(proposal_id: str, request: Request):
     result = get_patch_proposal(proposal_id, request)
     return {"proposal_id": proposal_id, "audit": result["audit"], "approval_audit": result["approval_audit"]}
+
+
+@router.post("/{proposal_id}/reject")
+def reject_patch_proposal(proposal_id: str, request: Request):
+    """Persist an explicit owner rejection; a rejected proposal can never be confirmed."""
+    principal = _operator(request)
+    _initialize()
+    try:
+        with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = _owned_proposal(db, proposal_id, principal["subject"])
+            rejected = db.execute(
+                "SELECT 1 FROM dgm_owner_patch_proposal_events WHERE proposal_id=? AND event_type='OWNER_REJECTED' LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+            if rejected:
+                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "owner_rejected")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Owner rejected this proposal; confirmation is permanently refused.")
+            if row["status"] != "PROPOSED":
+                raise HTTPException(status_code=409, detail="Only a pending proposal can be rejected.")
+            existing = db.execute(
+                "SELECT 1 FROM dgm_owner_patch_proposal_events WHERE proposal_id=? AND event_type='OWNER_REJECTED' LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+            if existing:
+                raise HTTPException(status_code=409, detail="Proposal was already rejected.")
+            _audit(db, proposal_id, principal["subject"], "OWNER_REJECTED", "explicit_owner_decision")
+            db.commit()
+    except HTTPException:
+        raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Rejection could not be durably recorded.") from None
+    return {"proposal_id": proposal_id, "status": "REJECTED", "rejected": True, "applied": False}
 
 @router.post("/{proposal_id}/confirm", status_code=201)
 def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: Request):
