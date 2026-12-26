@@ -638,6 +638,40 @@ def test_http_recover_refuses_execution_still_running_in_process(owner_api, monk
     assert state["status"] == "TESTING"
 
 
+def test_http_owner_can_list_only_own_recent_proposals(owner_api, monkeypatch):
+    client, owner, reader, _, _ = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    created = create(client, owner).json()
+    response = client.get("/operator/patch-proposals?limit=20", headers=owner)
+    assert response.status_code == 200
+    assert response.json()["count"] == 1
+    assert response.json()["proposals"][0]["proposal_id"] == created["proposal_id"]
+    assert client.get("/operator/patch-proposals", headers=reader).status_code == 403
+    other_token, _ = session_manager.create_session(subject="other-operator", scopes={"local-client", "operator"})
+    other = {"Authorization": "Bearer " + other_token}
+    assert client.get("/operator/patch-proposals", headers=other).json()["count"] == 0
+
+
+def test_http_owner_rejection_is_durable_and_prevents_confirmation(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    data = create(client, owner).json()
+    original = (tmp_path / "repo" / "src" / "module.py").read_text(encoding="utf-8")
+    rejected = client.post(f"/operator/patch-proposals/{data['proposal_id']}/reject", headers=owner)
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "REJECTED"
+    detail = client.get(f"/operator/patch-proposals/{data['proposal_id']}", headers=owner).json()
+    assert detail["status"] == "REJECTED"
+    assert detail["audit"][-1]["event_type"] == "OWNER_REJECTED"
+    confirmation_response = client.post(
+        f"/operator/patch-proposals/{data['proposal_id']}/confirm",
+        headers=owner,
+        json=confirmation(data),
+    )
+    assert confirmation_response.status_code == 409
+    assert (tmp_path / "repo" / "src" / "module.py").read_text(encoding="utf-8") == original
+    assert client.post(f"/operator/patch-proposals/{data['proposal_id']}/reject", headers=owner).status_code == 409
+
 def _set_lease(tmp_path, proposal_id, owner_id, expiry):
     import sqlite3
     with sqlite3.connect(tmp_path / "owner-patch.sqlite3") as db:
@@ -673,3 +707,37 @@ def test_http_tests_refuse_live_lease_from_another_process(owner_api, monkeypatc
     response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/tests", headers=owner,
                            json={"test_paths": ["tests/test_module.py"]})
     assert response.status_code == 409
+
+def test_http_list_before_any_proposal_is_empty_and_creates_no_database(owner_api):
+    client, owner, _, _, tmp_path = owner_api
+    response = client.get("/operator/patch-proposals", headers=owner)
+    assert response.status_code == 200 and response.json() == {"proposals": [], "count": 0}
+    assert not (tmp_path / "owner-patch.sqlite3").exists()
+
+def test_http_review_page_sees_and_confirms_proposal_from_another_local_client(owner_api, monkeypatch):
+    client, owner, _, _, _ = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    data = create(client, owner).json()
+    review_token, _ = session_manager.create_session(subject="dgm-mat-operator-review", scopes={"local-client", "operator"})
+    review = {"Authorization": "Bearer " + review_token}
+    listed = client.get("/operator/patch-proposals", headers=review).json()
+    assert listed["count"] == 1 and listed["proposals"][0]["integrity_ok"] is True
+    confirmed = client.post(f"/operator/patch-proposals/{data['proposal_id']}/confirm", headers=review, json=confirmation(data))
+    assert confirmed.status_code == 201, confirmed.text
+    detail = client.get(f"/operator/patch-proposals/{data['proposal_id']}", headers=review).json()
+    assert detail["status"] == "CONFIRMED" and detail["approval_audit"][0]["event_type"] == "CREATED"
+
+def test_http_list_marks_tampered_proposal_without_hiding_others(owner_api, monkeypatch):
+    import sqlite3
+    client, owner, _, _, tmp_path = owner_api
+    monkeypatch.setattr(patch_owner_api, "ReadOnlyPatchProposalEngine", FakeEngine)
+    data = create(client, owner).json()
+    db = sqlite3.connect(tmp_path / "owner-patch.sqlite3")
+    payload = json.loads(db.execute("SELECT payload_json FROM dgm_owner_patch_proposals").fetchone()[0])
+    payload["diff"] = "tampered"
+    db.execute("UPDATE dgm_owner_patch_proposals SET payload_json=?", (json.dumps(payload),)); db.commit(); db.close()
+    listed = client.get("/operator/patch-proposals", headers=owner)
+    assert listed.status_code == 200
+    item = listed.json()["proposals"][0]
+    assert item["proposal_id"] == data["proposal_id"] and item["integrity_ok"] is False
+    assert "integridade falhada" in item["objective"]
