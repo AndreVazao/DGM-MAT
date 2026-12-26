@@ -33,6 +33,9 @@ def test_review_page_is_loopback_only_and_has_no_external_resources():
     assert "connect-src 'self'" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store"
     assert "fetch(path" in response.text
+    assert 'id="connect-button"' in response.text
+    assert 'addEventListener("click",start)' in response.text
+    assert "start();" not in response.text
     assert "https://" not in response.text
     assert "http://" not in response.text
 
