@@ -48,7 +48,11 @@ Write-Host "Expected SHA-256: $expectedHash"
 Write-Host "The updater will verify the digest, request graceful shutdown, back up local state and replace only managed runtime files."
 
 try {
-    & $installer -PackageExe $packageExe -ExpectedExeSha256 $expectedHash
+    $installerResult = @(& $installer -PackageExe $packageExe -ExpectedExeSha256 $expectedHash)
+    if ($installerResult -contains 3) {
+        Write-Host "The executable was installed, but runtime startup/readiness failed. Recovery manifest and backup are preserved."
+        exit 3
+    }
 }
 catch {
     Write-Error ("DGM-MAT update failed: " + $_.Exception.GetType().Name + ": " + $_.Exception.Message)
