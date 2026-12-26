@@ -318,14 +318,6 @@ def reject_patch_proposal(proposal_id: str, request: Request):
         with _connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = _owned_proposal(db, proposal_id, principal["subject"])
-            rejected = db.execute(
-                "SELECT 1 FROM dgm_owner_patch_proposal_events WHERE proposal_id=? AND event_type='OWNER_REJECTED' LIMIT 1",
-                (proposal_id,),
-            ).fetchone()
-            if rejected:
-                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "owner_rejected")
-                db.commit()
-                raise HTTPException(status_code=409, detail="Owner rejected this proposal; confirmation is permanently refused.")
             if row["status"] != "PROPOSED":
                 raise HTTPException(status_code=409, detail="Only a pending proposal can be rejected.")
             existing = db.execute(
@@ -348,7 +340,16 @@ def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: R
     _initialize()
     try:
         with _connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = _owned_proposal(db, proposal_id, principal["subject"])
+            rejected = db.execute(
+                "SELECT 1 FROM dgm_owner_patch_proposal_events WHERE proposal_id=? AND event_type='OWNER_REJECTED' LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+            if rejected:
+                _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "owner_rejected")
+                db.commit()
+                raise HTTPException(status_code=409, detail="Owner rejected this proposal; confirmation is permanently refused.")
             if row["status"] != "PROPOSED":
                 _audit(db, proposal_id, principal["subject"], "CONFIRM_REJECTED", "replay")
                 db.commit()
