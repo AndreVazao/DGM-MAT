@@ -636,3 +636,40 @@ def test_http_recover_refuses_execution_still_running_in_process(owner_api, monk
     assert response.status_code == 409
     state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
     assert state["status"] == "TESTING"
+
+
+def _set_lease(tmp_path, proposal_id, owner_id, expiry):
+    import sqlite3
+    with sqlite3.connect(tmp_path / "owner-patch.sqlite3") as db:
+        db.execute("UPDATE dgm_owner_patch_executions SET owner_id=?,owner_pid=4242,heartbeat_at_utc='2026-01-01T00:00:00Z',lease_expires_at_utc=? WHERE proposal_id=?",
+                   (owner_id, expiry, proposal_id))
+
+def test_http_recover_refuses_live_lease_from_another_process(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, _, _, _, copy_sha = _seed_recovery_execution(client, owner, monkeypatch, tmp_path, "TESTING")
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    _set_lease(tmp_path, data["proposal_id"], "other-process-instance", "2999-01-01T00:00:00Z")
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 409
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["status"] == "TESTING" and state["owner_id"] == "other-process-instance"
+
+def test_http_recover_expired_lease_reconciles_from_evidence(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, _, _, _, copy_sha = _seed_recovery_execution(client, owner, monkeypatch, tmp_path, "TESTING")
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    _set_lease(tmp_path, data["proposal_id"], "dead-process-instance", "2000-01-01T00:00:00Z")
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/recover", headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["retry_ready"] is True
+    state = client.get(f"/operator/patch-proposals/{data['proposal_id']}/execution", headers=owner).json()
+    assert state["owner_id"] is None  # lease released after recovery
+
+def test_http_tests_refuse_live_lease_from_another_process(owner_api, monkeypatch):
+    client, owner, _, _, tmp_path = owner_api
+    data, _, _, _, _, _, copy_sha = _seed_recovery_execution(client, owner, monkeypatch, tmp_path, "TEST_UNAVAILABLE")
+    monkeypatch.setattr(patch_owner_api.IsolatedCopyTestRunner, "_load_copy", _fake_copy_loader(copy_sha))
+    _set_lease(tmp_path, data["proposal_id"], "other-process-instance", "2999-01-01T00:00:00Z")
+    response = client.post(f"/operator/patch-proposals/{data['proposal_id']}/tests", headers=owner,
+                           json={"test_paths": ["tests/test_module.py"]})
+    assert response.status_code == 409
