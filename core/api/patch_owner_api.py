@@ -2,7 +2,7 @@
 from __future__ import annotations
 import hashlib, json, os, sqlite3, threading, uuid
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from fastapi import APIRouter, HTTPException, Request
@@ -19,6 +19,74 @@ router = APIRouter(prefix="/operator/patch-proposals", tags=["operator-patch-pro
 # itself. A crash clears the registry with the process.
 _ACTIVE_EXECUTIONS: set[str] = set()
 _ACTIVE_LOCK = threading.Lock()
+# Durable multi-process ownership: each process instance claims the
+# execution row in the ledger (owner id + pid + heartbeat + lease expiry)
+# before apply/tests/recover work. Another process sees a live lease and
+# gets 409; an expired lease is only taken over by recover, which still
+# reconciles from evidence and never invents success.
+_INSTANCE_ID = uuid.uuid4().hex
+_HEARTBEATS: dict[str, threading.Event] = {}
+
+def _lease_seconds() -> float:
+    try:
+        return min(600.0, max(0.3, float(os.getenv("DGM_EXECUTION_LEASE_SECONDS", "30"))))
+    except ValueError:
+        return 30.0
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+def _utc_text(moment: datetime) -> str:
+    return moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+def _lease_live(execution) -> bool:
+    try:
+        owner = execution["owner_id"]; expiry = execution["lease_expires_at_utc"]
+    except (KeyError, IndexError):
+        return False
+    return bool(owner) and bool(expiry) and expiry > _utc_text(_utc_now())
+
+def _claim_lease(db, proposal_id: str) -> None:
+    now = _utc_now()
+    db.execute(
+        "UPDATE dgm_owner_patch_executions SET owner_id=?,owner_pid=?,heartbeat_at_utc=?,lease_expires_at_utc=? WHERE proposal_id=?",
+        (_INSTANCE_ID, os.getpid(), _utc_text(now), _utc_text(now + timedelta(seconds=_lease_seconds())), proposal_id),
+    )
+
+def _start_heartbeat(proposal_id: str) -> None:
+    stop = threading.Event()
+    with _ACTIVE_LOCK:
+        _HEARTBEATS[proposal_id] = stop
+    def beat() -> None:
+        interval = max(0.05, _lease_seconds() / 3.0)
+        while not stop.wait(interval):
+            try:
+                now = _utc_now()
+                with _connect() as db:
+                    db.execute(
+                        "UPDATE dgm_owner_patch_executions SET heartbeat_at_utc=?,lease_expires_at_utc=? WHERE proposal_id=? AND owner_id=?",
+                        (_utc_text(now), _utc_text(now + timedelta(seconds=_lease_seconds())), proposal_id, _INSTANCE_ID),
+                    )
+            except Exception:
+                pass  # lease expiry + evidence recovery is the honest fallback
+    threading.Thread(target=beat, daemon=True, name=f"dgm-lease-{proposal_id[:8]}").start()
+
+def _stop_heartbeat(proposal_id: str) -> None:
+    with _ACTIVE_LOCK:
+        stop = _HEARTBEATS.pop(proposal_id, None)
+    if stop is not None:
+        stop.set()
+
+def _release_lease(proposal_id: str) -> None:
+    _stop_heartbeat(proposal_id)
+    try:
+        with _connect() as db:
+            db.execute(
+                "UPDATE dgm_owner_patch_executions SET owner_id=NULL,owner_pid=NULL,heartbeat_at_utc=NULL,lease_expires_at_utc=NULL WHERE proposal_id=? AND owner_id=?",
+                (proposal_id, _INSTANCE_ID),
+            )
+    except Exception:
+        pass
 
 def _mark_active(proposal_id: str) -> None:
     with _ACTIVE_LOCK:
@@ -105,6 +173,11 @@ def _initialize() -> None:
                 created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_dgm_owner_patch_execution_status ON dgm_owner_patch_executions(status, updated_at_utc)")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(dgm_owner_patch_executions)")}
+            for name, kind in (("owner_id", "TEXT"), ("owner_pid", "INTEGER"),
+                               ("heartbeat_at_utc", "TEXT"), ("lease_expires_at_utc", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE dgm_owner_patch_executions ADD COLUMN {name} {kind}")
 
     except (OSError, sqlite3.Error, RuntimeError):
         raise HTTPException(status_code=503, detail="Proposal ledger unavailable; no operation was confirmed.") from None
@@ -410,9 +483,11 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
                 "INSERT INTO dgm_owner_patch_executions(proposal_id,status,destination,evidence_directory) VALUES(?,?,?,?)",
                 (proposal_id, "APPLYING", str(destination), str(evidence)),
             )
+            _claim_lease(db, proposal_id)
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_STARTED")
             db.commit()
             _mark_active(proposal_id)
+            _start_heartbeat(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -460,11 +535,11 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
     try:
         with _connect() as db:
             changed = db.execute(
-                "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING'",
-                (execution_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
+                "UPDATE dgm_owner_patch_executions SET status=?,apply_result_json=?,owner_id=NULL,owner_pid=NULL,heartbeat_at_utc=NULL,lease_expires_at_utc=NULL,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='APPLYING' AND owner_id=?",
+                (execution_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id, _INSTANCE_ID),
             ).rowcount
             if changed != 1:
-                _unmark_active(proposal_id)
+                _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
                 raise HTTPException(status_code=503, detail="Execution state changed during apply; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_APPLY_" + execution_status, str(result_data.get("error_code") or ""))
             approval_state = db.execute("SELECT status FROM patch_approvals WHERE approval_id=?", (row["approval_id"],)).fetchone()
@@ -473,9 +548,9 @@ def apply_confirmed_patch(proposal_id: str, request: Request):
                 db.execute("UPDATE dgm_owner_patch_proposals SET status='PROPOSED',approval_id=NULL,confirmed_at_utc=NULL WHERE proposal_id=?", (proposal_id,))
                 _audit(db, proposal_id, principal["subject"], "APPROVAL_EXPIRED_RECONFIRM_REQUIRED", "expiry_race")
     except sqlite3.Error:
-        _unmark_active(proposal_id)
+        _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
         raise HTTPException(status_code=503, detail="Apply result could not be durably recorded; inspect the applier evidence before retrying.")
-    _unmark_active(proposal_id)
+    _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
     if execution_status == "APPLIED":
         return {"proposal_id": proposal_id, "status": execution_status, "apply_result": result_data, "tests_started": False}
     code = 409 if execution_status == "REJECTED" else 503
@@ -501,6 +576,8 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
             if len(set(selected)) != len(selected) or any(path not in allowed_tests for path in selected):
                 raise HTTPException(status_code=403, detail="Requested tests exceed the host test-file allowlist.")
             execution = _execution_read(db, proposal_id)
+            if execution is not None and _lease_live(execution) and execution["owner_id"] != _INSTANCE_ID:
+                raise HTTPException(status_code=409, detail="Execution is owned by another live process; retry after it finishes.")
             if execution is None or execution["status"] not in {"APPLIED", "TEST_UNAVAILABLE"} or not execution["apply_result_json"]:
                 raise HTTPException(status_code=409, detail="Tests require an applied copy or retryable TEST_UNAVAILABLE result.")
             retrying_unavailable = execution["status"] == "TEST_UNAVAILABLE"
@@ -520,11 +597,14 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
                 "UPDATE dgm_owner_patch_executions SET status='TESTING',updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status=?",
                 (proposal_id, execution["status"]),
             ).rowcount
+            if changed == 1:
+                _claim_lease(db, proposal_id)
             if changed != 1:
                 raise HTTPException(status_code=409, detail="A test run already exists or another request claimed it.")
             _audit(db, proposal_id, principal["subject"], "PATCH_TESTS_RETRY_STARTED" if retrying_unavailable else "PATCH_TESTS_STARTED", ",".join(selected))
             db.commit()
             _mark_active(proposal_id)
+            _start_heartbeat(proposal_id)
     except HTTPException:
         raise
     except (OSError, sqlite3.Error):
@@ -570,17 +650,17 @@ def run_patch_tests(proposal_id: str, body: PatchTestsRequest, request: Request)
     try:
         with _connect() as db:
             changed = db.execute(
-                "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING'",
-                (final_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id),
+                "UPDATE dgm_owner_patch_executions SET status=?,test_result_json=?,owner_id=NULL,owner_pid=NULL,heartbeat_at_utc=NULL,lease_expires_at_utc=NULL,updated_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE proposal_id=? AND status='TESTING' AND owner_id=?",
+                (final_status, json.dumps(result_data, ensure_ascii=False, sort_keys=True), proposal_id, _INSTANCE_ID),
             ).rowcount
             if changed != 1:
-                _unmark_active(proposal_id)
+                _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
                 raise HTTPException(status_code=503, detail="Execution state changed during tests; inspect evidence via recover before retrying.")
             _audit(db, proposal_id, principal["subject"], "PATCH_" + final_status, str(result_data.get("error_code") or ""))
     except sqlite3.Error:
-        _unmark_active(proposal_id)
+        _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
         raise HTTPException(status_code=503, detail="Test result could not be durably recorded; do not infer success.")
-    _unmark_active(proposal_id)
+    _unmark_active(proposal_id); _stop_heartbeat(proposal_id)
     return {"proposal_id": proposal_id, "status": final_status, "test_result": result_data}
 
 
@@ -600,8 +680,13 @@ def get_patch_execution(proposal_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Execution not found.") from None
     if execution is None:
         return {"proposal_id": proposal_id, "status": "NOT_STARTED", "apply_result": None, "test_result": None}
+    keys = execution.keys()
     return {
         "proposal_id": proposal_id, "status": execution["status"],
+        "owner_id": execution["owner_id"] if "owner_id" in keys else None,
+        "owner_pid": execution["owner_pid"] if "owner_pid" in keys else None,
+        "heartbeat_at_utc": execution["heartbeat_at_utc"] if "heartbeat_at_utc" in keys else None,
+        "lease_expires_at_utc": execution["lease_expires_at_utc"] if "lease_expires_at_utc" in keys else None,
         "destination": execution["destination"], "evidence_directory": execution["evidence_directory"],
         "apply_result": json.loads(execution["apply_result_json"]) if execution["apply_result_json"] else None,
         "test_result": json.loads(execution["test_result_json"]) if execution["test_result_json"] else None,
@@ -791,6 +876,42 @@ def _approval_consumed_state(row) -> bool | None:
 
 @router.post("/{proposal_id}/recover")
 def recover_patch_execution(proposal_id: str, request: Request):
+    principal = _operator(request)
+    if _is_active(proposal_id):
+        raise HTTPException(status_code=409, detail="Execution is still running in this process; recovery only reconciles interrupted work.")
+    _initialize()
+    # Claim durable ownership first (short lock wait): a live lease owned
+    # by another process means real work is running there -> 409, never
+    # steal it. An expired lease may be claimed here, but the recovery
+    # below still reconciles only from existing evidence.
+    try:
+        connection = sqlite3.connect(str(_database_path()), timeout=0.5)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=500")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            _owned_proposal(connection, proposal_id, principal["subject"])
+            execution = _execution_read(connection, proposal_id)
+            if execution is not None and _lease_live(execution) and execution["owner_id"] != _INSTANCE_ID:
+                connection.rollback()
+                raise HTTPException(status_code=409, detail="Execution is owned by another live process; recovery only reconciles interrupted work.")
+            if execution is not None:
+                _claim_lease(connection, proposal_id)
+            connection.commit()
+        finally:
+            connection.close()
+    except HTTPException:
+        raise
+    except (OSError, sqlite3.Error):
+        raise HTTPException(status_code=409, detail="Execution ledger is busy in another process; retry shortly.") from None
+    _start_heartbeat(proposal_id)
+    try:
+        return _recover_patch_execution_claimed(proposal_id, request)
+    finally:
+        _release_lease(proposal_id)
+
+
+def _recover_patch_execution_claimed(proposal_id: str, request: Request):
     principal = _operator(request)
     projects = _allowlisted_projects()
     _initialize()
