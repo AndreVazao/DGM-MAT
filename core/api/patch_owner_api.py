@@ -340,7 +340,6 @@ def confirm_patch_proposal(proposal_id: str, body: OwnerConfirmation, request: R
     _initialize()
     try:
         with _connect() as db:
-            db.execute("BEGIN IMMEDIATE")
             row = _owned_proposal(db, proposal_id, principal["subject"])
             rejected = db.execute(
                 "SELECT 1 FROM dgm_owner_patch_proposal_events WHERE proposal_id=? AND event_type='OWNER_REJECTED' LIMIT 1",
